@@ -5209,6 +5209,27 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   margin-top: 18px;
 }
 
+/* 重命名等操作的额外提醒：不阻断操作，但写清楚连带影响 */
+.modal-warning {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 9px 11px;
+  border: 1px solid color-mix(in srgb, var(--warning) 35%, var(--line));
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+
+.modal-warning .icon {
+  flex: none;
+  margin-top: 1px;
+  color: var(--warning);
+}
+
 .modal label {
   display: block;
   margin-bottom: 7px;

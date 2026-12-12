@@ -64,6 +64,13 @@ window.localStorage = localStorageStub;
   });
 })();
 
+// linkedom 的 input 没有 select()；真实 Chromium 有，弹窗打开时会全选输入内容。
+// 同样只在测试环境补齐，避免被测代码为测试做妥协。
+(function patchInputSelect() {
+  const proto = Object.getPrototypeOf(document.createElement('input'));
+  if (typeof proto.select !== 'function') proto.select = function () {};
+})();
+
 /* ---------- 假 API ---------- */
 const calls = [];
 function record(name, args) {
@@ -438,6 +445,26 @@ test('首屏渲染游戏列表，打开游戏只请求一次包列表', async ()
   await settle(4);
   const profileCards = document.querySelectorAll('.profile-card');
   assert.ok(profileCards.length >= 1, '应当渲染配置卡片');
+});
+
+test('重命名配置：提示需要重新创建桌面快捷方式', async () => {
+  const renameButton = document.querySelector('.card-rename');
+  assert.ok(renameButton, '配置卡片应有重命名按钮');
+  click(renameButton);
+  await settle(2);
+
+  const modal = document.querySelector('.modal');
+  assert.ok(modal, '应打开重命名弹窗');
+  assert.ok(modal.textContent.includes('桌面快捷方式'), '应提示快捷方式的连带影响');
+  assert.ok(modal.textContent.includes('找不到配置'), '应说明旧快捷方式会找不到配置');
+
+  const cancel = [...modal.querySelectorAll('button')].find(
+    (button) => button.textContent.trim() === '取消'
+  );
+  assert.ok(cancel, '重命名弹窗应有取消按钮');
+  click(cancel);
+  await settle(2);
+  assert.equal(document.querySelector('.modal'), null);
 });
 
 test('打开游戏：1 次 list + 1 次 refresh（带 revision），进入配置后不再请求', async () => {

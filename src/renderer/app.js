@@ -7797,7 +7797,9 @@
       label: '配置名称',
       placeholder: '例如：原版增强',
       confirmText: '保存',
-      value: profile.name
+      value: profile.name,
+      warning:
+        '如果已经为这个配置创建了桌面快捷方式，重命名后需要重新创建快捷方式，否则旧快捷方式会提示找不到配置。'
     });
     if (name === null || name === profile.name) return;
 
@@ -10386,6 +10388,14 @@
         },
         h('h2', { text: options.title }),
         h('div', { class: 'field' }, h('label', { text: options.label }), input),
+        options.warning
+          ? h(
+              'div',
+              { class: 'modal-warning' },
+              icon('alert', 'icon-sm'),
+              h('span', { text: options.warning })
+            )
+          : null,
         h(
           'div',
           { class: 'modal-actions' },
