@@ -51,8 +51,8 @@ function resolveMelonLoaderTarget(context) {
     return `${modsPrefix}${relative}`;
   }
 
-  // 0.7+：与 r2modman 的生态安装规则对齐——plugins 落 Plugins/<包名>/，
-  // userlibs 落 UserLibs/<包名>/，mods 落 Mods/<包名>/，UserData 同样按包隔离
+  // 0.7+：plugins 落 Plugins/<包名>/，userlibs 落 UserLibs/<包名>/，
+  // mods 落 Mods/<包名>/，UserData 同样按包隔离
   if (/^userdata\//i.test(relative)) {
     return `UserData/${folderName}/${relative.slice('userdata/'.length)}`;
   }
@@ -78,8 +78,7 @@ const path = require('node:path');
 const { app } = require('electron');
 
 // 可选的自定义规则文件：<userData>/install-rules.json
-// 结构与 r2modman 的 InstallationRules 对齐（route / trackingMethod / defaultFileExtensions），
-// 例如：
+// 每条规则支持 route / trackingMethod / defaultFileExtensions，例如：
 // {
 //   "games": {
 //     "some-community": {
@@ -101,14 +100,29 @@ let cachedStamp = null;
 let cachedFile = null;
 let cachedGames = null;
 
+// 规则文件「不存在」这个结果也缓存几秒。
+// 实现方法：解压时每个条目都会调用 resolveTarget，没有自定义规则文件（绝大多数用户）时
+// 旧实现会为每个条目做一次注定失败的 statSync，上万个条目就是上万次系统调用。
+// 缓存后一次解压最多查一次；规则文件新建 / 修改后最多 5 秒内生效。
+const MISSING_RECHECK_MS = 5000;
+let missingFile = null;
+let missingCheckedAt = 0;
+
 function loadGameRules(file) {
   if (!file) return null;
+
+  if (missingFile === file && Date.now() - missingCheckedAt < MISSING_RECHECK_MS) return null;
 
   let stamp = '';
   try {
     const stat = fs.statSync(file);
     stamp = `${stat.size}:${stat.mtimeMs}`;
+    missingFile = null;
   } catch {
+    missingFile = file;
+    missingCheckedAt = Date.now();
+    // 文件被删除后不能继续沿用旧内容
+    cachedGames = null;
     return null;
   }
 
@@ -140,6 +154,8 @@ function matchCustomRule(rules, relative, folderName) {
 
     const route = rule.route.replace(/^\/+|\/+$/g, '');
     if (!route) continue;
+    // 规则文件是本机可编辑的，但仍然拒绝 .. / 盘符，避免自定义路由把文件写到配置目录之外
+    if (/(^|[\\/])\.\.([\\/]|$)/.test(route) || /^[a-z]:/i.test(route)) continue;
     const trackingMethod = String(rule.trackingMethod || 'subdir').toLowerCase();
 
     if (trackingMethod === 'flatten' || trackingMethod === 'state' || trackingMethod === 'none') {

@@ -3,12 +3,14 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { spawn, execFileSync } = require('node:child_process');
+const { spawn, execFile } = require('node:child_process');
+const { promisify } = require('node:util');
 const { app } = require('electron');
 const store = require('./store');
 const profiles = require('./profiles');
 const installer = require('./installer');
 const loaders = require('./loaders');
+const { writeFileAtomicSync } = require('./fsAtomic');
 
 const GAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 
@@ -20,10 +22,6 @@ function assertGame(game) {
     throw new Error('游戏标识无效');
   }
   return game;
-}
-
-function launchStateFile(game) {
-  return path.join(app.getPath('userData'), 'launch-state', `${assertGame(game)}.json`);
 }
 
 function pathExists(target) {
@@ -49,43 +47,6 @@ function removeEntry(target) {
     fs.rmSync(target, { recursive: true, force: true });
   } else {
     fs.rmSync(target, { force: true });
-  }
-}
-
-// 清理旧版本启动器遗留在游戏目录里的链接/备份文件。
-function restoreLegacyLaunchState(game) {
-  let state = null;
-  try {
-    state = JSON.parse(fs.readFileSync(launchStateFile(game), 'utf8'));
-  } catch {
-    return;
-  }
-
-  if (!state || typeof state.gameDir !== 'string' || !Array.isArray(state.entries)) return;
-
-  for (const entry of state.entries) {
-    const target = path.join(state.gameDir, entry.name);
-    const backup = `${target}.ctr-backup`;
-
-    try {
-      removeEntry(target);
-    } catch (error) {
-      throw new Error(`无法清理旧的启动文件，请先关闭游戏后重试（${error.message}）`);
-    }
-
-    if (entry.backup && pathExists(backup)) {
-      try {
-        fs.renameSync(backup, target);
-      } catch (error) {
-        throw new Error(`无法恢复旧的游戏文件，请先关闭游戏后重试（${error.message}）`);
-      }
-    }
-  }
-
-  try {
-    fs.rmSync(launchStateFile(game), { force: true });
-  } catch {
-    // Ignore.
   }
 }
 
@@ -117,9 +78,14 @@ function findPreloader(profileDir) {
   throw new Error('当前配置缺少 BepInEx 预加载器，请先安装 BepInExPack');
 }
 
-function detectSteamAppId(exePath) {
+// 从游戏可执行文件路径推断 Steam App ID。
+// 实现方法：先向上找到 steamapps/common 这一层，再读该库里的 appmanifest_*.acf；
+// 所有文件读取都走异步 API，且清单解析结果按目录缓存 60 秒——
+// 同一份清单在打开游戏、启动游戏、手动检测时会被反复读取，缓存后不再重复扫盘。
+async function detectSteamAppId(exePath) {
   try {
-    let current = path.dirname(exePath);
+    const exeDir = path.dirname(exePath);
+    let current = exeDir;
     let commonDir = null;
 
     while (true) {
@@ -135,47 +101,123 @@ function detectSteamAppId(exePath) {
     if (!commonDir) return null;
 
     const steamapps = path.dirname(commonDir);
-    const gameFolder = path.relative(commonDir, path.dirname(exePath)).split(path.sep)[0];
+    const gameFolder = path.relative(commonDir, exeDir).split(path.sep)[0];
     if (!gameFolder) return null;
 
-    const manifests = fs
-      .readdirSync(steamapps)
-      .filter((name) => /^appmanifest_\d+\.acf$/i.test(name));
+    // 先查本库的 appmanifest（通常一两个文件），找不到再去扫全部 Steam 库，
+    // 避免每次冷启动都把整台机器的清单读一遍
+    const matchDir = (apps) =>
+      apps.find(
+        (app) =>
+          app.appId && path.basename(app.dir).toLowerCase() === gameFolder.toLowerCase()
+      );
 
-    for (const manifest of manifests) {
-      const content = fs.readFileSync(path.join(steamapps, manifest), 'utf8');
-      const installDir = content.match(/"installdir"\s+"([^"]+)"/i);
-      if (installDir && installDir[1].toLowerCase() === gameFolder.toLowerCase()) {
-        const appId = manifest.match(/(\d+)/);
-        if (appId) return appId[1];
-      }
-    }
+    const local = matchDir(await readSteamappsManifests(steamapps));
+    if (local) return local.appId;
+
+    const installed = matchDir(await steamInstalledApps());
+    if (installed) return installed.appId;
   } catch {
-    // App ID can be entered manually.
+    // App ID 可以手动填写
   }
 
   return null;
 }
 
-function readRegistryValue(key, value) {
+const execFileAsync = promisify(execFile);
+
+// 受限环境（安全策略禁止调用 reg.exe）或自动化测试里可以跳过注册表探测：
+// 设置 CTR_DISABLE_REGISTRY=1 后只用环境变量里的常见安装位置继续检测。
+// 正常运行时不会设置这个变量，仍然优先读注册表。
+function registryDisabled() {
+  return process.platform !== 'win32' || process.env.CTR_DISABLE_REGISTRY === '1';
+}
+
+// 读取注册表值。
+// 实现方法：改用异步 execFile（原来的 execFileSync 每次会阻塞主进程几十毫秒，打开游戏 / 设置时可见卡顿），
+// 带 5 秒超时与 windowsHide，不会弹出控制台窗口。
+async function readRegistryValue(key, value) {
+  if (registryDisabled()) return null;
   try {
-    const output = execFileSync('reg', ['query', key, '/v', value], {
+    const { stdout } = await execFileAsync('reg', ['query', key, '/v', value], {
       encoding: 'utf8',
-      windowsHide: true
+      windowsHide: true,
+      timeout: 5000,
+      maxBuffer: 1024 * 1024
     });
-    const match = output.match(new RegExp(`${value}\\s+REG_SZ\\s+(.+)`, 'i'));
+    const match = String(stdout).match(new RegExp(`${value}\\s+REG_(?:SZ|DWORD)\\s+(.+)`, 'i'));
     return match ? match[1].trim() : null;
   } catch {
     return null;
   }
 }
 
-function findSteamRoots() {
+// Windows 8.3 短路径（8.3 未启用时原样返回）。
+// Steam 的 -applaunch 会把参数按原始命令行转发给游戏，Node 对引号的转义会以 \" 形式
+// 传到游戏进程，Doorstop 无法识别。带空格的配置路径改用短路径，从根源上去掉空格。
+async function getShortPath(target) {
+  const text = String(target || '');
+  if (process.platform !== 'win32' || !text || !/\s/.test(text)) return text;
+
+  try {
+    const windowsPath = text.replace(/\//g, '\\');
+    const { stdout } = await execFileAsync(
+      'cmd.exe',
+      [
+        '/d',
+        '/s',
+        '/c',
+        // chcp 65001：优先按 UTF-8 输出；部分系统仍会按 OEM 代码页输出，下面再兜底解码
+        `chcp 65001>nul & for %I in ("${windowsPath}") do @echo %~sI`
+      ],
+      {
+        encoding: 'buffer',
+        windowsHide: true,
+        // /c 后面整段都是命令；verbatim 避免 Node 再包一层引号把命令里的引号弄坏
+        windowsVerbatimArguments: true,
+        timeout: 5000,
+        maxBuffer: 1024 * 1024
+      }
+    );
+
+    const buffer = Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout));
+    let output = '';
+    try {
+      output = new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+    } catch {
+      try {
+        // 中文 Windows 的 cmd 可能仍按 GBK 输出
+        output = new TextDecoder('gbk').decode(buffer);
+      } catch {
+        output = buffer.toString('latin1');
+      }
+    }
+
+    const lines = output
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    const shortPath = lines.length > 0 ? lines[lines.length - 1] : '';
+    return shortPath && shortPath.length < text.length ? shortPath : text;
+  } catch {
+    return text;
+  }
+}
+
+// Steam 安装位置 / 库目录 / 已安装游戏清单在一次会话里几乎不变。
+// 实现方法：三份结果各自缓存 60 秒——既不会每次打开游戏都去查注册表和扫盘，
+// 也能在用户中途安装新游戏后的一分钟内感知到变化。
+const STEAM_CACHE_TTL_MS = 60 * 1000;
+
+async function findSteamRoots() {
+  const cached = findSteamRoots.cache;
+  if (cached.value && Date.now() - cached.at < STEAM_CACHE_TTL_MS) return cached.value;
+
   const roots = [];
-  const userPath = readRegistryValue('HKCU\\Software\\Valve\\Steam', 'SteamPath');
+  const userPath = await readRegistryValue('HKCU\\Software\\Valve\\Steam', 'SteamPath');
   if (userPath) roots.push(userPath);
 
-  const machinePath = readRegistryValue(
+  const machinePath = await readRegistryValue(
     'HKLM\\SOFTWARE\\WOW6432Node\\Valve\\Steam',
     'InstallPath'
   );
@@ -186,16 +228,143 @@ function findSteamRoots() {
     path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Steam')
   );
 
+  findSteamRoots.cache = { at: Date.now(), value: roots };
   return roots;
 }
+findSteamRoots.cache = { at: 0, value: null };
 
-function findSteamExe() {
-  for (const root of findSteamRoots()) {
+async function findSteamExe() {
+  for (const root of await findSteamRoots()) {
     const exe = path.join(root, 'steam.exe');
     if (pathExists(exe)) return exe;
   }
 
   return null;
+}
+
+// 解析 Steam 的 VDF 配置文本（localconfig.vdf 等）。
+// 实现方法：只支持带引号的键值和嵌套花括号、忽略 // 注释，足够读出启动选项。
+function parseVdf(text) {
+  const source = String(text || '').replace(/^\uFEFF/, '');
+  let pos = 0;
+
+  const skipWhitespace = () => {
+    while (pos < source.length) {
+      const ch = source[pos];
+      if (/\s/.test(ch)) {
+        pos += 1;
+      } else if (ch === '/' && source[pos + 1] === '/') {
+        pos += 2;
+        while (pos < source.length && source[pos] !== '\n') pos += 1;
+      } else {
+        break;
+      }
+    }
+  };
+
+  const readString = () => {
+    pos += 1; // 跳过开头的引号
+    let out = '';
+    while (pos < source.length) {
+      const ch = source[pos];
+      if (ch === '\\' && pos + 1 < source.length) {
+        out += source[pos + 1];
+        pos += 2;
+      } else if (ch === '"') {
+        pos += 1;
+        break;
+      } else {
+        out += ch;
+        pos += 1;
+      }
+    }
+    return out;
+  };
+
+  const readToken = () => {
+    skipWhitespace();
+    if (pos >= source.length) return null;
+    const ch = source[pos];
+    if (ch === '{' || ch === '}') {
+      pos += 1;
+      return ch;
+    }
+    if (ch === '"') return readString();
+    // 未加引号的 token（如平台条件宏），整段读出来
+    let out = '';
+    while (pos < source.length && !/[\s{}"]/.test(source[pos])) {
+      out += source[pos];
+      pos += 1;
+    }
+    return out || null;
+  };
+
+  const readObject = () => {
+    const result = {};
+    for (;;) {
+      const key = readToken();
+      if (key === null || key === '}') return result;
+      const next = readToken();
+      if (next === '{') result[key] = readObject();
+      else if (next !== null) result[key] = next;
+    }
+  };
+
+  return readObject();
+}
+
+// 读取 Steam 客户端里为某个游戏设置的启动选项（属性 → 通用 → 启动选项）。
+// 保存在 userdata/<账号>/config/localconfig.vdf 的 apps.<appId>.LaunchOptions。
+async function readSteamLaunchOptions(steamExe, appId) {
+  try {
+    if (!/^\d+$/.test(String(appId))) return '';
+    const userdataDir = path.join(path.dirname(steamExe), 'userdata');
+    if (!(await fs.promises.stat(userdataDir)).isDirectory()) return '';
+
+    // 优先用当前登录账号；读不到注册表时回退到最近更新过的账号目录
+    let accountDir = null;
+    const activeUser = await readRegistryValue(
+      'HKCU\\Software\\Valve\\Steam\\ActiveProcess',
+      'ActiveUser'
+    );
+    if (activeUser) {
+      const accountId = parseInt(activeUser, 16);
+      const dir = Number.isFinite(accountId) && accountId > 0 ? path.join(userdataDir, String(accountId)) : null;
+      if (dir && fs.existsSync(dir)) accountDir = dir;
+    }
+
+    if (!accountDir) {
+      const entries = await fs.promises.readdir(userdataDir, { withFileTypes: true });
+      let newest = null;
+      for (const entry of entries) {
+        if (!entry.isDirectory() || !/^\d+$/.test(entry.name)) continue;
+        const configPath = path.join(userdataDir, entry.name, 'config', 'localconfig.vdf');
+        try {
+          const stat = await fs.promises.stat(configPath);
+          if (!newest || stat.mtimeMs > newest.mtimeMs) {
+            newest = { dir: path.join(userdataDir, entry.name), mtimeMs: stat.mtimeMs };
+          }
+        } catch {
+          // 该账号没有 localconfig.vdf，跳过
+        }
+      }
+      accountDir = newest ? newest.dir : null;
+    }
+
+    if (!accountDir) return '';
+
+    const text = await fs.promises.readFile(
+      path.join(accountDir, 'config', 'localconfig.vdf'),
+      'utf8'
+    );
+    const data = parseVdf(text);
+    const store = data.UserLocalConfigStore;
+    const steam = store && store.Software && store.Software.Valve && store.Software.Valve.Steam;
+    const app = steam && steam.apps && steam.apps[String(appId)];
+    return String((app && app.LaunchOptions) || '').trim();
+  } catch {
+    return '';
+  }
 }
 
 /* ---------- 自动检测游戏安装路径 ---------- */
@@ -211,8 +380,11 @@ function parseManifestField(content, key) {
   return match ? match[1] : '';
 }
 
-// Steam 可能装在任意磁盘，库目录记录在 libraryfolders.vdf 里
-function readSteamLibraries() {
+// Steam 可能装在任意磁盘，库目录记录在 libraryfolders.vdf 里。异步读取 + 60 秒缓存
+async function readSteamLibraries() {
+  const cached = readSteamLibraries.cache;
+  if (cached.value && Date.now() - cached.at < STEAM_CACHE_TTL_MS) return cached.value;
+
   const libraries = [];
   const seen = new Set();
 
@@ -224,9 +396,9 @@ function readSteamLibraries() {
     libraries.push(dir);
   };
 
-  for (const root of findSteamRoots()) {
+  for (const root of await findSteamRoots()) {
     try {
-      if (!fs.statSync(root).isDirectory()) continue;
+      if (!(await fs.promises.stat(root)).isDirectory()) continue;
     } catch {
       continue;
     }
@@ -235,7 +407,7 @@ function readSteamLibraries() {
 
     let content = '';
     try {
-      content = fs.readFileSync(path.join(root, 'steamapps', 'libraryfolders.vdf'), 'utf8');
+      content = await fs.promises.readFile(path.join(root, 'steamapps', 'libraryfolders.vdf'), 'utf8');
     } catch {
       continue;
     }
@@ -247,50 +419,76 @@ function readSteamLibraries() {
     }
   }
 
+  readSteamLibraries.cache = { at: Date.now(), value: libraries };
   return libraries;
 }
+readSteamLibraries.cache = { at: 0, value: null };
 
-function steamInstalledApps() {
+// 解析某个 steamapps 目录里的全部 appmanifest（appId / 名称 / 安装目录）。按目录缓存
+async function readSteamappsManifests(steamapps) {
+  const cached = readSteamappsManifests.cache.get(steamapps);
+  if (cached && Date.now() - cached.at < STEAM_CACHE_TTL_MS) return cached.apps;
+
   const apps = [];
+  let names = [];
+  try {
+    names = await fs.promises.readdir(steamapps);
+  } catch {
+    names = [];
+  }
 
-  for (const library of readSteamLibraries()) {
-    const steamapps = path.join(library, 'steamapps');
-    let names = [];
+  for (const name of names) {
+    if (!/^appmanifest_\d+\.acf$/i.test(name)) continue;
+
+    let content = '';
     try {
-      names = fs.readdirSync(steamapps);
+      content = await fs.promises.readFile(path.join(steamapps, name), 'utf8');
     } catch {
       continue;
     }
 
-    for (const name of names) {
-      if (!/^appmanifest_\d+\.acf$/i.test(name)) continue;
+    const installDir = parseManifestField(content, 'installdir');
+    if (!installDir) continue;
 
-      let content = '';
-      try {
-        content = fs.readFileSync(path.join(steamapps, name), 'utf8');
-      } catch {
-        continue;
-      }
+    apps.push({
+      name: parseManifestField(content, 'name'),
+      dir: path.join(steamapps, 'common', installDir),
+      appId: (name.match(/(\d+)/) || [])[1] || ''
+    });
+  }
 
-      const installDir = parseManifestField(content, 'installdir');
-      if (!installDir) continue;
+  readSteamappsManifests.cache.set(steamapps, { at: Date.now(), apps });
+  return apps;
+}
+readSteamappsManifests.cache = new Map();
 
-      apps.push({
-        name: parseManifestField(content, 'name'),
-        dir: path.join(steamapps, 'common', installDir)
-      });
+async function steamInstalledApps() {
+  const cached = steamInstalledApps.cache;
+  if (cached.value && Date.now() - cached.at < STEAM_CACHE_TTL_MS) return cached.value;
+
+  const apps = [];
+  const seen = new Set();
+  for (const library of await readSteamLibraries()) {
+    const steamapps = path.join(library, 'steamapps');
+    for (const app of await readSteamappsManifests(steamapps)) {
+      const key = app.dir.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      apps.push(app);
     }
   }
 
+  steamInstalledApps.cache = { at: Date.now(), value: apps };
   return apps;
 }
+steamInstalledApps.cache = { at: 0, value: null };
 
-function epicInstalledApps() {
+async function epicInstalledApps() {
   const apps = [];
   const manifest = 'C:\\ProgramData\\Epic\\UnrealEngineLauncher\\LauncherInstalled.dat';
 
   try {
-    const data = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+    const data = JSON.parse(await fs.promises.readFile(manifest, 'utf8'));
     for (const item of data.InstallationList || []) {
       if (!item || typeof item.InstallLocation !== 'string' || !item.InstallLocation) continue;
       apps.push({ name: String(item.AppName || ''), dir: item.InstallLocation });
@@ -305,10 +503,10 @@ function epicInstalledApps() {
 const IGNORED_GAME_EXE =
   /^(unins\d*|unitycrashhandler(64)?|crashreportclient(editor)?|dxsetup|vcredist.*|ue4prereqsetup.*|notification_helper|launcherhelper)\.exe$/i;
 
-function findGameExecutable(gameDir, keys) {
+async function findGameExecutable(gameDir, keys) {
   let entries = [];
   try {
-    entries = fs.readdirSync(gameDir, { withFileTypes: true });
+    entries = await fs.promises.readdir(gameDir, { withFileTypes: true });
   } catch {
     return null;
   }
@@ -350,11 +548,11 @@ function findGameExecutable(gameDir, keys) {
 }
 
 // 根据 Thunderstore 标识/名称在 Steam、Epic 的已安装游戏里匹配可执行文件
-function detectGamePath(game, displayName) {
+async function detectGamePath(game, displayName) {
   const keys = [...new Set([normalizeMatchKey(game), normalizeMatchKey(displayName)])].filter(Boolean);
   if (keys.length === 0) return null;
 
-  const apps = [...steamInstalledApps(), ...epicInstalledApps()];
+  const apps = [...(await steamInstalledApps()), ...(await epicInstalledApps())];
 
   const exact = apps.filter((app) => {
     const folderKey = normalizeMatchKey(path.basename(app.dir));
@@ -376,7 +574,7 @@ function detectGamePath(game, displayName) {
 
   for (const app of candidates) {
     const exeKeys = [...keys, normalizeMatchKey(path.basename(app.dir))].filter(Boolean);
-    const exe = findGameExecutable(app.dir, exeKeys);
+    const exe = await findGameExecutable(app.dir, exeKeys);
     if (exe) return exe;
   }
 
@@ -392,22 +590,15 @@ function fileHash(file) {
 }
 
 // ============================================================
-// 启动文件同步（参考 r2modman 的 ModLinker）
-// 每次启动把 Profile 根目录的文件复制到游戏目录并记录清单；
-// 下次启动删掉上一份清单里、当前 Profile 已不需要的文件。
-// 这样 BepInEx / MelonLoader / 原版之间切换不会残留对方的注入 DLL。
+// 启动文件同步
+// 每次启动把 Profile 根目录的文件复制到游戏目录，并记录清单。
+// 只负责写入当前配置需要的文件，不删除游戏目录里已有的其它文件。
 // ============================================================
 
-// 游戏目录里可能残留的注入文件名：即使没有清单（旧版本管理器），也参与清理
-const KNOWN_LOADER_ROOT_FILES = [
-  'version.dll',
-  'dobby.dll',
-  'winhttp.dll',
-  'doorstop_config.ini',
-  '.doorstop_version'
-];
 const LINK_IGNORED_ROOT_FILES = new Set([
   'mods.yml',
+  // 管理器自己的配置清单只属于 Profile，不能同步进游戏目录
+  'profile.json',
   '.ds_store',
   'readme.md',
   'changelog.md',
@@ -422,20 +613,27 @@ function linkedFilesPath(game) {
 }
 
 function readLinkedFiles(game) {
+  const file = linkedFilesPath(game);
   try {
-    const data = JSON.parse(fs.readFileSync(linkedFilesPath(game), 'utf8'));
+    const data = JSON.parse(fs.readFileSync(file, 'utf8'));
     if (Array.isArray(data.files)) return data.files.filter((name) => typeof name === 'string');
-  } catch {
-    // 没有清单时按空处理
+  } catch (error) {
+    // 文件不存在 = 还没同步过；内容损坏则删掉它，避免一直按空清单处理
+    if (error && error.code !== 'ENOENT') {
+      try {
+        fs.rmSync(file, { force: true });
+      } catch {
+        // 删除失败时仍按空清单处理
+      }
+    }
   }
   return [];
 }
 
+// 同步清单原子写：进程被杀时不会留下半截 JSON（损坏的清单会导致旧注入文件永远清不掉）
 function writeLinkedFiles(game, files) {
   try {
-    const file = linkedFilesPath(game);
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify({ files }, null, 2), 'utf8');
+    writeFileAtomicSync(linkedFilesPath(game), JSON.stringify({ files }, null, 2));
   } catch {
     // 清单写入失败不影响启动
   }
@@ -454,15 +652,25 @@ function profileRootFiles(profileDir) {
   }
 }
 
-// profileDir 传 null 表示原版启动：清掉上次同步进游戏目录的文件
+// 覆盖游戏目录里的同名文件前，先把用户原件改名成 <文件>.ctr-backup。
+// 只在「第一次碰这个文件」时备份：之后备份里是用户原件，不能再用我们自己的旧版本覆盖它。
+function backupGameFile(target) {
+  const backup = `${target}.ctr-backup`;
+  if (pathExists(backup)) return;
+  try {
+    if (pathExists(target)) fs.renameSync(target, backup);
+  } catch {
+    // 备份失败（文件被占用）时继续同步，保持原有行为
+  }
+}
+
+// profileDir 传 null 表示原版启动：不写文件，也不清理游戏目录
 // 返回失败的条目，调用方据此提示「文件被占用、本次可能加载不到 Mod」
 function linkProfileFiles(game, gameDir, profileDir) {
+  if (!profileDir) return { changed: false, failed: [] };
+
   const desired = profileRootFiles(profileDir);
-  const desiredKeys = new Set(desired.map((name) => name.toLowerCase()));
   const previous = readLinkedFiles(game);
-  // 没有清单说明是旧版本管理器留下的文件：只在这种情况下额外清理已知注入文件，
-  // 之后完全按清单精确清理，不误删游戏自己的文件
-  const legacyMigration = !pathExists(linkedFilesPath(game));
   let changed = false;
   const failed = [];
 
@@ -471,6 +679,10 @@ function linkProfileFiles(game, gameDir, profileDir) {
     const target = path.join(gameDir, name);
     try {
       if (pathExists(target) && fileHash(target) === fileHash(source)) continue;
+      // 第一次接管这个文件名时，先把游戏目录里原有的文件备份走
+      if (!previous.some((item) => item.toLowerCase() === name.toLowerCase())) {
+        backupGameFile(target);
+      }
       fs.copyFileSync(source, target);
       changed = true;
     } catch {
@@ -479,120 +691,8 @@ function linkProfileFiles(game, gameDir, profileDir) {
     }
   }
 
-  const cleanup = new Set(previous.map((name) => name.toLowerCase()));
-  if (legacyMigration) {
-    for (const name of KNOWN_LOADER_ROOT_FILES) cleanup.add(name);
-  }
-
-  for (const name of cleanup) {
-    if (desiredKeys.has(name)) continue;
-    const target = path.join(gameDir, name);
-    // 清掉旧版本留下的标记/禁用文件
-    removeEntry(`${target}.ctr-managed`);
-    removeEntry(`${target}.ctr-disabled`);
-    if (!pathExists(target)) continue;
-    try {
-      removeEntry(target);
-      changed = true;
-    } catch {
-      // 文件被占用时忽略，下次启动再清
-      failed.push(name);
-    }
-  }
-
   writeLinkedFiles(game, desired);
   return { changed, failed };
-}
-
-// 这些文件名可能被加载器注入，也可能是游戏自带的；只在确认归属后删除
-const INJECTION_CANDIDATES = ['version.dll', 'dobby.dll', 'winhttp.dll', 'Doorstop.dll'];
-const INJECTION_MARKERS = {
-  'version.dll': ['melonloader', 'bootstrap.dll'],
-  'dobby.dll': ['dobby'],
-  'winhttp.dll': ['unitydoorstop', 'doorstop'],
-  'Doorstop.dll': ['doorstop']
-};
-
-function fileContainsMarker(file, markers) {
-  try {
-    const stat = fs.statSync(file);
-    if (!stat.isFile() || stat.size > 5 * 1024 * 1024) return false;
-
-    const length = Math.min(stat.size, 512 * 1024);
-    const buffer = Buffer.alloc(length);
-    const fd = fs.openSync(file, 'r');
-    try {
-      fs.readSync(fd, buffer, 0, length, 0);
-    } finally {
-      fs.closeSync(fd);
-    }
-    const text = buffer.toString('latin1').toLowerCase();
-    return markers.some((marker) => text.includes(marker.toLowerCase()));
-  } catch {
-    return false;
-  }
-}
-
-// 清理不在清单里的历史注入文件（例如早期 MelonLoader 留下的 version.dll）。
-// 判定依据：与任一 Profile 里的同名文件哈希一致，或文件内含对应加载器标记。
-function cleanupStaleInjection(game, gameDir) {
-  const knownHashes = new Set();
-  try {
-    for (const profile of profiles.listProfiles(game)) {
-      const dir = profiles.getProfileDir(game, profile.id);
-      for (const name of INJECTION_CANDIDATES) {
-        const file = path.join(dir, name);
-        if (!pathExists(file)) continue;
-        const hash = fileHash(file);
-        if (hash) knownHashes.add(hash);
-      }
-    }
-  } catch {
-    // Profile 读取失败时退化为只按文件标记判断
-  }
-
-  let removed = 0;
-  for (const name of INJECTION_CANDIDATES) {
-    const target = path.join(gameDir, name);
-    if (!pathExists(target)) continue;
-
-    try {
-      const hash = fileHash(target);
-      const owned = (hash && knownHashes.has(hash)) || fileContainsMarker(target, INJECTION_MARKERS[name] || []);
-      if (!owned) continue;
-      removeEntry(target);
-      removed += 1;
-    } catch {
-      // 文件被占用时跳过
-    }
-  }
-  return removed;
-}
-
-// 删除配置后调用：只清理「所有剩余配置根目录里都不存在」的同步文件
-function pruneLinkedFiles(game, gameDir, remainingProfileDirs) {
-  const keepKeys = new Set();
-  for (const dir of remainingProfileDirs) {
-    for (const name of profileRootFiles(dir)) keepKeys.add(name.toLowerCase());
-  }
-
-  const previous = readLinkedFiles(game);
-  const keep = [];
-  for (const name of previous) {
-    if (keepKeys.has(name.toLowerCase())) {
-      keep.push(name);
-      continue;
-    }
-    const target = path.join(gameDir, name);
-    if (pathExists(target)) {
-      try {
-        removeEntry(target);
-      } catch {
-        // 文件被占用时忽略
-      }
-    }
-  }
-  writeLinkedFiles(game, keep);
 }
 
 function ensureDoorstopProxy(gameDir, profileDir) {
@@ -608,10 +708,19 @@ function ensureDoorstopProxy(gameDir, profileDir) {
   let libsSynced = true;
   if (pathExists(sourceLibs)) {
     const targetLibs = path.join(gameDir, 'doorstop_libs');
+    const backupLibs = `${targetLibs}.ctr-backup`;
     const staging = `${targetLibs}.ctr-new`;
     try {
       removeEntry(staging);
       fs.cpSync(sourceLibs, staging, { recursive: true });
+      // 第一次整体替换前把游戏目录里原有的 doorstop_libs 挪到 .ctr-backup，避免直接清掉用户文件
+      if (pathExists(targetLibs) && !pathExists(backupLibs)) {
+        try {
+          fs.renameSync(targetLibs, backupLibs);
+        } catch {
+          // 备份失败时继续按原逻辑替换，注入优先
+        }
+      }
       removeEntry(targetLibs);
       fs.renameSync(staging, targetLibs);
     } catch {
@@ -632,7 +741,7 @@ function ensureDoorstopProxy(gameDir, profileDir) {
 // MelonLoader：用 version.dll 注入，核心和 Mods 留在 Profile
 // ============================================================
 
-// r2modman 的做法：--melonloader.basedir 指向 Profile，MelonLoader / Mods / UserData
+// --melonloader.basedir 指向 Profile，MelonLoader / Mods / UserData
 // 全部直接从 Profile 读取，不需要拷贝进游戏目录
 const MELON_BASEDIR_ARG = '--melonloader.basedir';
 // 原版启动用官方参数禁用 Mod 加载，避免去改动游戏目录里的注入 DLL
@@ -679,7 +788,7 @@ function setIniValue(text, section, key, value) {
 }
 
 // 游戏目录里的 doorstop_config.ini 必须保持「关闭 + 相对路径」。
-// 绝对预加载器路径只通过启动参数传入（与 r2modman 一致），否则从 Steam 直接启动也会加载 Mod。
+// 绝对预加载器路径只通过启动参数传入，否则从 Steam 直接启动也会加载 Mod。
 function writeDoorstopConfig(gameDir, enabled) {
   const file = path.join(gameDir, 'doorstop_config.ini');
   let text = '';
@@ -698,41 +807,6 @@ function writeDoorstopConfig(gameDir, enabled) {
 
   fs.writeFileSync(file, text, 'utf8');
   return file;
-}
-
-// 一次性迁移：旧版本把绝对预加载器路径写进了 ini，导致 Steam 直接启动也注入。
-// 只处理指向自己 Profile 目录的绝对路径，避免误改其它工具的配置。
-function disablePersistentInjection(gameDir) {
-  const file = path.join(gameDir, 'doorstop_config.ini');
-  if (!pathExists(file)) return false;
-
-  let text = '';
-  try {
-    text = fs.readFileSync(file, 'utf8');
-  } catch {
-    return false;
-  }
-
-  const profilesRoot = path.join(app.getPath('userData'), 'profiles').toLowerCase();
-  // ini 里的路径可能用正斜杠（BepInEx 默认写法），比较前统一成反斜杠
-  const normalized = text.toLowerCase().replace(/\//g, '\\');
-  // 只处理指向自己 Profile 目录的绝对路径，避免误改其它工具的配置
-  if (!normalized.includes(profilesRoot)) return false;
-  const hasAbsoluteTarget = /target(?:_assembly|Assembly)\s*=\s*[A-Za-z]:[\\/]/i.test(text);
-  if (!hasAbsoluteTarget) return false;
-
-  text = setIniValue(text, 'General', 'enabled', 'false');
-  text = setIniValue(text, 'UnityDoorstop', 'enabled', 'false');
-  // 恢复成不存在的相对路径：即使 ini 被重新启用，也不会加载 Profile 里的 Mod
-  text = setIniValue(text, 'General', 'target_assembly', 'BepInEx\\core\\BepInEx.Preloader.dll');
-  text = setIniValue(text, 'UnityDoorstop', 'targetAssembly', 'BepInEx\\core\\BepInEx.Preloader.dll');
-
-  try {
-    fs.writeFileSync(file, text, 'utf8');
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function writeLaunchLog(data) {
@@ -774,6 +848,12 @@ function splitArgs(text) {
   return args;
 }
 
+// 先按模板拆好参数，再在单个参数内替换 {preloader}。
+// 这样预加载器路径带空格时不会被当成多个参数（配置目录名允许空格）。
+function expandLaunchArgs(template, preloader) {
+  return splitArgs(template).map((arg) => arg.replace(/\{preloader\}/gi, preloader));
+}
+
 function launchViaCmd(program, args, cwd) {
   return new Promise((resolve, reject) => {
     const child = spawn('cmd.exe', ['/c', 'start', '""', program, ...args], {
@@ -812,15 +892,13 @@ function launchProgram(program, args, cwd) {
   });
 }
 
-async function launchGame(game, profileId, modded) {
+async function launchGame(game, profileId, modded, options) {
   assertGame(game);
 
   const settings = store.readSettings();
   const exePath = settings.gamePaths[game];
   if (!exePath) throw new Error('请先设置游戏路径');
   if (!fs.existsSync(exePath)) throw new Error('游戏路径不存在，请重新设置');
-
-  restoreLegacyLaunchState(game);
 
   const exeDir = path.dirname(exePath);
   let args = [];
@@ -832,6 +910,12 @@ async function launchGame(game, profileId, modded) {
   const warnings = [];
   // 非错误类提示（例如自动修复了历史配置）
   const notices = [];
+  // 桌面快捷方式可以指定本次启动方式；其它启动参数仍然读取全局设置
+  const requestedMode = options && options.launchMode;
+  const launchMode =
+    requestedMode === 'steam' || requestedMode === 'direct' || requestedMode === 'custom'
+      ? requestedMode
+      : settings.launchMode || 'steam';
 
   if (modded) {
     const profileDir = profiles.getProfileDir(game, profileId);
@@ -879,12 +963,19 @@ async function launchGame(game, profileId, modded) {
         warnings.push('游戏目录仍残留 winhttp.dll（BepInEx 注入文件），已尽量关闭 Doorstop 以免冲突');
       }
 
-      // 与 r2modman 一致：让 MelonLoader 直接从 Profile 读核心、Mods 和 UserData
+      // 让 MelonLoader 直接从 Profile 读核心、Mods 和 UserData。
+      // Steam 转发参数时带空格的路径会失效，改用 8.3 短路径。
       const modArgsTemplate =
         (settings.modLaunchArgs || {})[game] || loader.defaultLaunchArgs || '';
+      const basedir = launchMode === 'steam' ? await getShortPath(profileDir) : profileDir;
+      if (launchMode === 'steam' && /\s/.test(basedir)) {
+        warnings.push(
+          '配置路径包含空格，且系统未启用 8.3 短路径；请把配置改名为不含空格的名称，否则 Steam 可能无法加载 MelonLoader'
+        );
+      }
       args = [
         MELON_BASEDIR_ARG,
-        profileDir,
+        basedir,
         ...splitArgs(modArgsTemplate.replace(/\{preloader\}/gi, ''))
       ];
     } else {
@@ -893,6 +984,14 @@ async function launchGame(game, profileId, modded) {
         warnings.push('doorstop_libs 未能更新（可能被游戏占用），Doorstop 可能仍是旧版本');
       }
       preloader = findPreloader(profileDir).replace(/\\/g, '/');
+      if (launchMode === 'steam') {
+        preloader = (await getShortPath(preloader)).replace(/\\/g, '/');
+        if (/\s/.test(preloader)) {
+          warnings.push(
+            '配置路径包含空格，且系统未启用 8.3 短路径；请把配置改名为不含空格的名称，否则 Steam 可能无法加载 BepInEx'
+          );
+        }
+      }
 
       // ini 保持关闭，绝对路径只走启动参数：这样从 Steam 直接启动仍然是原版
       configFile = writeDoorstopConfig(exeDir, false);
@@ -905,15 +1004,10 @@ async function launchGame(game, profileId, modded) {
       // 用户可以在游戏设置里自定义 Mod 启动参数，{preloader} 会替换为当前配置的预加载器路径
       const modArgsTemplate =
         (settings.modLaunchArgs || {})[game] || loader.defaultLaunchArgs || DEFAULT_MOD_LAUNCH_ARGS;
-      args = splitArgs(modArgsTemplate.replace(/\{preloader\}/gi, preloader));
+      args = expandLaunchArgs(modArgsTemplate, preloader);
     }
   } else {
-    // 原版启动：清掉上次同步进游戏目录的注入文件
-    const linkResult = linkProfileFiles(game, exeDir, null);
-    for (const name of linkResult.failed) {
-      warnings.push(`原版启动清理游戏目录中的 ${name} 失败（可能被游戏占用）`);
-    }
-
+    // 原版启动：不删除游戏目录里的文件，改用 Doorstop / MelonLoader 的关闭参数
     // 文件删不掉（比如被占用）时仍用开关参数兜底
     if (pathExists(path.join(exeDir, 'winhttp.dll'))) {
       configFile = writeDoorstopConfig(exeDir, false);
@@ -927,7 +1021,6 @@ async function launchGame(game, profileId, modded) {
     if (pathExists(path.join(exeDir, 'version.dll'))) args.push(MELON_NO_MODS_ARG);
   }
 
-  const launchMode = settings.launchMode || 'steam';
   // 用户在游戏设置里填写的启动参数，Steam / 直接 / 自定义启动都会附加
   const userArgs = splitArgs((settings.launchArgs || {})[game]);
   let appId = null;
@@ -935,9 +1028,14 @@ async function launchGame(game, profileId, modded) {
   let targetProgram = exePath;
   let launchArgs = args;
   let customArgs = [];
+  let steamOptionArgs = [];
 
   if (launchMode === 'steam') {
-    appId = String(detectSteamAppId(exePath) || settings.steamAppIds[game] || '');
+    // 优先用上次检测后存下的 App ID：冷启动（尤其是桌面快捷方式）不必再扫 Steam 清单
+    const storedAppId = String((settings.steamAppIds || {})[game] || '');
+    appId = /^\d+$/.test(storedAppId)
+      ? storedAppId
+      : String((await detectSteamAppId(exePath)) || '');
     if (!/^\d+$/.test(appId)) {
       throw new Error('未识别到 Steam App ID，请重新启动并按提示输入');
     }
@@ -945,8 +1043,27 @@ async function launchGame(game, profileId, modded) {
     steamExe =
       settings.steamPath && fs.existsSync(settings.steamPath)
         ? settings.steamPath
-        : findSteamExe();
+        : await findSteamExe();
     if (!steamExe) throw new Error('未找到 Steam，请确认 Steam 已安装');
+
+    // 开关开启时读取 Steam 客户端里为该游戏设置的启动选项并一并附加。
+    // 范围为「按配置独立」时用当前配置自己的开关，否则用全局开关。
+    // 含 %command% 的选项是完整命令行模板，无法拆成参数附加，跳过并提示。
+    const includeSteamArgs =
+      settings.steamLaunchArgsScope === 'profile'
+        ? Boolean(profileId) &&
+          (settings.profileSteamLaunchArgs || {})[`${game}::${profileId}`] === true
+        : settings.includeSteamLaunchArgs === true;
+    if (includeSteamArgs) {
+      const optionsText = await readSteamLaunchOptions(steamExe, appId);
+      if (optionsText) {
+        if (/%command%/i.test(optionsText)) {
+          warnings.push('Steam 启动选项包含 %command%，无法附加，已跳过');
+        } else {
+          steamOptionArgs = splitArgs(optionsText);
+        }
+      }
+    }
   } else if (launchMode === 'custom') {
     targetProgram = settings.customLaunchPath;
     if (!targetProgram || !fs.existsSync(targetProgram)) {
@@ -964,6 +1081,10 @@ async function launchGame(game, profileId, modded) {
   } catch {
     // Ignore.
   }
+
+  // Steam 会按原始命令行转发参数，手动加引号会被 Node 转义成 \" 传给游戏；
+  // 配置路径在上面已换成不含空格的 8.3 短路径，这里不再做引号处理。
+  const steamArgs = launchMode === 'steam' ? [...args, ...userArgs, ...steamOptionArgs] : [];
 
   writeLaunchLog({
     time: new Date().toISOString(),
@@ -983,6 +1104,8 @@ async function launchGame(game, profileId, modded) {
     launchArgs,
     customArgs,
     userArgs,
+    steamArgs,
+    steamOptionArgs,
     steamExe,
     appId,
     warnings,
@@ -990,7 +1113,7 @@ async function launchGame(game, profileId, modded) {
   });
 
   if (launchMode === 'steam') {
-    await launchSteam(steamExe, appId, [...args, ...userArgs]);
+    await launchSteam(steamExe, appId, steamArgs);
   } else {
     await launchProgram(targetProgram, [...launchArgs, ...userArgs], path.dirname(targetProgram));
   }
@@ -1011,9 +1134,9 @@ module.exports = {
   findPreloader,
   findSteamExe,
   launchGame,
+  expandLaunchArgs,
+  getShortPath,
+  readSteamLaunchOptions,
   ensureDoorstopProxy,
-  disablePersistentInjection,
-  cleanupStaleInjection,
-  linkProfileFiles,
-  pruneLinkedFiles
+  linkProfileFiles
 };

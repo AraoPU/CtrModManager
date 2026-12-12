@@ -13,6 +13,9 @@
       '<svg viewBox="0 0 24 24" fill="currentColor" stroke="none"><path d="M12 3.8l2.6 5.3 5.8.85-4.2 4.1 1 5.75L12 17.1l-5.2 2.7 1-5.75-4.2-4.1 5.8-.85z"/></svg>',
     plus: `${SVG_OPEN}<path d="M12 5v14M5 12h14"/></svg>`,
     folder: `${SVG_OPEN}<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h5a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2z"/></svg>`,
+    external: `${SVG_OPEN}<path d="M14 4h6v6"/><path d="M20 4l-9 9"/><path d="M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"/></svg>`,
+    reveal: `${SVG_OPEN}<path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h5a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-11a2 2 0 0 1-2-2z"/><path d="M10.3 14.7l4.4-4.4"/><path d="M11.6 10.3h3.1v3.1"/></svg>`,
+    desktop: `${SVG_OPEN}<rect x="3.5" y="4.5" width="17" height="12" rx="2"/><path d="M9 20h6"/><path d="M12 16.5V20"/></svg>`,
     trash: `${SVG_OPEN}<path d="M4 7h16"/><path d="M9 7V5.5A1.5 1.5 0 0 1 10.5 4h3A1.5 1.5 0 0 1 15 5.5V7"/><path d="M6.5 7l.8 12.1A1.5 1.5 0 0 0 8.8 20.5h6.4a1.5 1.5 0 0 0 1.5-1.4L17.5 7"/><path d="M10 11v5.5M14 11v5.5"/></svg>`,
     edit: `${SVG_OPEN}<path d="M4.5 19.5l4.3-1L19 8.3a2 2 0 0 0 0-2.8l-.5-.5a2 2 0 0 0-2.8 0L5.5 15.2z"/><path d="M14.2 6.7l3.1 3.1"/></svg>`,
     refresh: `${SVG_OPEN}<path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5.5V11h-5.5"/></svg>`,
@@ -66,7 +69,9 @@
       customLaunchPath: '',
       customLaunchArgs: '',
       theme: 'system',
-      showDownloadDialog: true
+      showDownloadDialog: true,
+      autoToggleDependencies: true,
+      shortcutBadge: true
     },
     games: null,
     fetchedAt: null,
@@ -88,6 +93,17 @@
     autoOpened: false,
     tabs: [],
     downloads: [],
+    // 分享码后台上传：与下载队列分开，标题栏单独提示
+    upload: null,
+    // 工作区状态栏：进入配置时获取 Thunderstore 模组列表的进度
+    modFetch: {
+      game: null,
+      active: false,
+      percent: 0,
+      label: '',
+      error: null,
+      updatedAt: 0
+    },
     browser: {
       slug: null,
       packages: [],
@@ -112,6 +128,7 @@
 
   const els = {
     main: document.getElementById('main'),
+    titlebar: document.querySelector('.titlebar'),
     homeTab: document.getElementById('home-tab'),
     tabStrip: document.getElementById('tab-strip'),
     toastRoot: document.getElementById('toast-root'),
@@ -119,21 +136,68 @@
     downloadsBadge: document.getElementById('downloads-badge'),
     downloadsButton: document.getElementById('btn-downloads'),
     downloadsProgress: document.getElementById('downloads-progress'),
-    downloadsProgressFill: document.getElementById('downloads-progress-fill')
+    downloadsProgressFill: document.getElementById('downloads-progress-fill'),
+    uploadButton: document.getElementById('btn-upload'),
+    uploadLabel: document.getElementById('upload-label')
   };
 
   let lastView = null;
   let lastPageKey = null;
+  // 分享码弹窗当前绑定的上传任务：主进程进度回来时只更新对应的弹窗
+  let activeProfileCodeModal = null;
+  // 页面级切换动画（View Transitions）：点击的卡片放大成页面，关闭时页面缩回卡片
+  const PAGE_HERO = 'page-hero';
+  let activeViewTransition = null;
+  let heroElement = null;
+  let pendingPageTransition = null;
+  // 过渡期间锁住 render：异步数据回来后若立刻 replaceChildren，会赶在浏览器捕获新快照前
+  // 把打了 view-transition-name 的新页面节点换掉，过渡就退化成整体淡入淡出。
+  let pageTransitionLock = false;
+  let pendingPageRender = false;
+  // 按视图记住滚动位置：主区 + 视图内所有可滚动容器（工作区侧栏、列表面板等）
+  const viewScrollMemory = new Map();
+
+  // 收集当前视图里所有滚动过的容器，按「类名 + 出现顺序」作为键
+  function captureScrollPositions() {
+    const items = [];
+    for (const el of els.main.querySelectorAll('*')) {
+      if (!el.scrollTop && !el.scrollLeft) continue;
+      if (el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth) continue;
+      items.push({ key: String(el.className || el.tagName), top: el.scrollTop, left: el.scrollLeft });
+    }
+    return items;
+  }
+
+  // 渲染完成后按同样的键把位置还回去；同一类名出现多次时按顺序一一对应
+  // 返回成功恢复的个数（内容还没铺开时会被浏览器钳成 0，调用方据此重试）
+  function restoreScrollPositions(items) {
+    if (!items || !items.length) return 0;
+    const byKey = new Map();
+    for (const item of items) {
+      if (!byKey.has(item.key)) byKey.set(item.key, []);
+      byKey.get(item.key).push(item);
+    }
+    let applied = 0;
+    for (const el of els.main.querySelectorAll('*')) {
+      const list = byKey.get(String(el.className || el.tagName));
+      if (!list || !list.length) continue;
+      const item = list.shift();
+      el.scrollTop = item.top;
+      el.scrollLeft = item.left;
+      if (Math.abs(el.scrollTop - item.top) < 2) applied += 1;
+    }
+    return applied;
+  }
   let activePicker = null;
   let dragSlug = null;
   let browserView = null;
   let browserSearchTimer = null;
   let downloadsView = null;
   let downloadsNav = null;
+  let workspaceStatus = null;
   let activeDownloadModal = null;
   let downloadsOverview = null;
   let modPicker = null;
-  let modDetail = null;
   // 正在自动检测路径的游戏，避免重复请求
   const pathDetectionInFlight = new Set();
   let steamPathDetectionInFlight = false;
@@ -215,6 +279,15 @@
     wireWindowControls();
     wireTabs();
     wireEvents();
+    // 窗口材质：Windows 11 用系统 Mica，其它环境保持本地实色样式
+    api.app
+      .windowMaterial()
+      .then((material) => {
+        document.documentElement.dataset.material = material === 'mica' ? 'mica' : 'solid';
+      })
+      .catch(() => {
+        document.documentElement.dataset.material = 'solid';
+      });
     render();
 
     const [settings, cache, version] = await Promise.all([
@@ -248,6 +321,7 @@
 
     render();
     maybeAutoOpen();
+    maybeAutoCheckUpdate();
     refreshGames();
   }
 
@@ -303,6 +377,9 @@
     document.getElementById('btn-close').addEventListener('click', () => api.window.close());
     document.getElementById('btn-settings').addEventListener('click', openGlobalSettings);
     document.getElementById('btn-downloads').addEventListener('click', openDownloadsOverview);
+    document.getElementById('btn-upload').addEventListener('click', () => {
+      if (state.upload) openProfileCodeModal(state.upload);
+    });
   }
 
   function wireTabs() {
@@ -319,6 +396,26 @@
   }
 
   function wireEvents() {
+    // 过渡伪元素在顶层会拦截鼠标：在捕获阶段先一步接管，结束动画再把这一下点击补发给真实控件
+    window.addEventListener(
+      'pointerdown',
+      (event) => {
+        if (!activeViewTransition || event.button !== 0) return;
+        const x = event.clientX;
+        const y = event.clientY;
+        const hadQueuedRender = pendingPageRender;
+        interruptPageTransition();
+        requestAnimationFrame(() => {
+          if (hadQueuedRender) render();
+          const target = document.elementFromPoint(x, y);
+          if (!target || target === document.documentElement || target === document.body) return;
+          // 只补发点击，避免重复触发 pointerdown 相关逻辑
+          target.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, clientX: x, clientY: y }));
+        });
+      },
+      true
+    );
+
     // preload 的 subscribe 会返回取消订阅函数，统一存起来，页面卸载时清理。
     const subscriptions = [
       api.downloads.onUpdate((tasks) => {
@@ -329,6 +426,28 @@
         handleProfileUpdated(info);
       })
     ];
+    if (typeof api.profiles.onUploadUpdate === 'function') {
+      subscriptions.push(
+        api.profiles.onUploadUpdate((task) => {
+          handleUploadUpdate(task);
+        })
+      );
+    }
+    // 旧版 preload 没有这个订阅时不影响其余功能
+    if (typeof api.mods.onProgress === 'function') {
+      subscriptions.push(
+        api.mods.onProgress((info) => {
+          handleModFetchProgress(info);
+        })
+      );
+    }
+    if (typeof api.app.onUpdateProgress === 'function') {
+      subscriptions.push(
+        api.app.onUpdateProgress((progress) => handleUpdateProgress(progress)),
+        api.app.onUpdateDownloaded((payload) => handleUpdateDownloaded(payload)),
+        api.app.onUpdateError((payload) => handleUpdateError(payload))
+      );
+    }
 
     window.addEventListener('beforeunload', () => {
       for (const unsubscribe of subscriptions) {
@@ -348,6 +467,15 @@
         onDownloadsUpdated();
       })
       .catch(() => {});
+
+    if (typeof api.profiles.profileCodeUploadState === 'function') {
+      api.profiles
+        .profileCodeUploadState()
+        .then((task) => {
+          if (task) handleUploadUpdate(task);
+        })
+        .catch(() => {});
+    }
 
     document.addEventListener('keydown', (event) => {
       if (event.key !== 'Escape' || !configEditor) return;
@@ -374,6 +502,84 @@
 
   function sortedGames(list) {
     return [...list].sort((a, b) => collator.compare(a.name, b.name));
+  }
+
+  // 备注名优先；没有备注时用游戏原名
+  function gameDisplayName(game) {
+    if (!game) return '';
+    const remark = (state.settings && state.settings.gameRemarks
+      ? state.settings.gameRemarks[game.identifier]
+      : '') || '';
+    return String(remark).trim() || game.name;
+  }
+
+  async function saveGameRemark(slug, value) {
+    const remarks = { ...((state.settings && state.settings.gameRemarks) || {}) };
+    const text = String(value || '').trim();
+    if (text) remarks[slug] = text;
+    else delete remarks[slug];
+    state.settings = { ...state.settings, gameRemarks: remarks };
+    try {
+      // 清空时必须显式传 null，主进程才知道要删掉这一项
+      const settings = await api.settings.update({ gameRemarks: { [slug]: text || null } });
+      if (settings) state.settings = settings;
+    } catch (error) {
+      toast(`保存备注失败：${errorText(error)}`, true);
+    }
+  }
+
+  // 记录最近打开的游戏（最新的在最前），收藏夹按这个顺序排
+  function rememberRecentGame(slug) {
+    if (!slug) return;
+    const list = Array.isArray(state.settings.recentGames) ? state.settings.recentGames : [];
+    if (list[0] === slug) return;
+    const next = [slug, ...list.filter((item) => item !== slug)].slice(0, 100);
+    state.settings = { ...state.settings, recentGames: next };
+    api.settings
+      .update({ recentGames: next })
+      .then((settings) => {
+        if (settings) state.settings = settings;
+      })
+      .catch(() => {});
+  }
+
+  // 点笔后把标题换成输入框：回车/点外面提交，Esc 取消，空白则还原原名
+  function startGameRemarkEdit(game, row, options) {
+    if (!row || row.querySelector('input')) return;
+    const current = ((state.settings && state.settings.gameRemarks) || {})[game.identifier] || '';
+    const extraClass = (options && options.inputClass) || '';
+    const input = h('input', {
+      type: 'text',
+      class: `game-title-input${extraClass ? ` ${extraClass}` : ''}`,
+      value: current,
+      placeholder: game.name,
+      autocomplete: 'off',
+      spellcheck: 'false'
+    });
+    row.replaceChildren(input);
+    input.focus();
+    input.select();
+
+    let settled = false;
+    const commit = async () => {
+      if (settled) return;
+      settled = true;
+      await saveGameRemark(game.identifier, input.value);
+      render();
+    };
+    input.addEventListener('blur', () => {
+      commit();
+    });
+    input.addEventListener('keydown', (event) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        input.blur();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        settled = true;
+        render();
+      }
+    });
   }
 
   function initialOf(name) {
@@ -563,12 +769,127 @@
     return span;
   }
 
+  /* ---------- Page transitions（安卓式容器变换，View Transitions） ---------- */
+
+  function requestOpenTransition(source) {
+    interruptPageTransition();
+    pendingPageTransition = { type: 'open', source: source || null, slug: null, profileId: null };
+  }
+
+  function requestCloseTransition(target) {
+    interruptPageTransition();
+    pendingPageTransition = {
+      type: 'close',
+      source: null,
+      slug: (target && target.slug) || null,
+      profileId: (target && target.profileId) || null
+    };
+  }
+
+  // 动画进行中再次导航：立刻结束上一场过渡，解锁渲染，让新页面从当前画面接着动
+  function interruptPageTransition() {
+    if (!activeViewTransition) return;
+    try {
+      activeViewTransition.skipTransition();
+    } catch (_) {
+      // 上一场过渡已经结束，忽略
+    }
+    activeViewTransition = null;
+    pageTransitionLock = false;
+    pendingPageRender = false;
+    clearHeroName();
+  }
+
+  function clearHeroName() {
+    if (heroElement) {
+      heroElement.style.viewTransitionName = '';
+      heroElement = null;
+    }
+  }
+
+  function escapeAttrValue(value) {
+    if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(String(value));
+    return String(value).replace(/["\\]/g, '\\$&');
+  }
+
+  function playPageTransition(request, view, applyView) {
+    interruptPageTransition();
+    clearHeroName();
+
+    const isClose = !!(request && request.type === 'close');
+    const source = !isClose && request ? request.source : null;
+
+    // 旧状态打标记：打开时是点击的卡片，关闭时是当前页面根
+    if (isClose) {
+      const currentRoot = els.main.firstElementChild;
+      if (currentRoot) {
+        heroElement = currentRoot;
+        currentRoot.style.viewTransitionName = PAGE_HERO;
+      }
+    } else if (source && source.isConnected) {
+      heroElement = source;
+      source.style.viewTransitionName = PAGE_HERO;
+    }
+
+    const transition = document.startViewTransition(() => {
+      applyView();
+
+      // 新状态打标记：打开时放大成新页面根，关闭时缩进目标卡片
+      let target = null;
+      if (isClose) {
+        if (request.slug) {
+          target = els.main.querySelector(
+            `.game-card[data-slug="${escapeAttrValue(request.slug)}"]`
+          );
+        }
+        if (!target && request.profileId) {
+          target = els.main.querySelector(
+            `.profile-card[data-profile-id="${escapeAttrValue(request.profileId)}"]`
+          );
+        }
+      } else {
+        target = view;
+      }
+      clearHeroName();
+      if (target) {
+        heroElement = target;
+        target.style.viewTransitionName = PAGE_HERO;
+      }
+    });
+
+    activeViewTransition = transition;
+    pageTransitionLock = true;
+    // 重名会让整个过渡被跳过；被打断/回调异常时 ready 会 reject，这里显式兜住
+    transition.ready.catch(() => {});
+    transition.updateCallbackDone.catch(() => {});
+    transition.finished
+      .finally(() => {
+        if (activeViewTransition !== transition) return;
+        activeViewTransition = null;
+        pageTransitionLock = false;
+        clearHeroName();
+        // 过渡期间攒下的重绘现在补上（数据已就绪，页面不动画地原地更新）
+        if (pendingPageRender) {
+          pendingPageRender = false;
+          render();
+        }
+      })
+      .catch(() => {});
+  }
+
   /* ---------- Rendering ---------- */
 
   function render() {
+    // 过渡播放期间，异步数据触发的重绘排队到过渡结束后再执行
+    if (pageTransitionLock) {
+      pendingPageRender = true;
+      return;
+    }
+
     closeDefaultPicker();
     downloadsView = null;
     downloadsNav = null;
+    workspaceStatus = null;
 
     if (state.view === 'game' && !currentGame()) {
       state.view = 'home';
@@ -596,30 +917,76 @@
     const currentDownloads = els.main.querySelector('.download-list');
     const downloadsScrolled = currentDownloads ? currentDownloads.scrollTop : 0;
     const viewChanged = lastView !== viewKey;
+    // 离开当前视图前，把主区和视图内所有滚动容器的位置都记到这个视图名下
+    if (viewChanged && lastView) {
+      viewScrollMemory.set(lastView, {
+        main: scrolled,
+        inner: captureScrollPositions()
+      });
+    }
     // 只在真正的页面级切换（主页 / 游戏 / 配置选择 ~ 工作区）时做缩放动画，
     // 左侧切换分区不再重复播放，避免一直"缩小放大"。
     const pageKey = isGame ? `game:${state.gameSlug}:${state.stage}` : 'home';
-    const animate = lastPageKey !== pageKey;
+    // 首次渲染（lastPageKey 为空）不做切换动画
+    const animate = lastPageKey !== null && lastPageKey !== pageKey;
+    // loading 只是过渡页：页面容器已在卡片点击时放大到位，内容就绪后原地换装，不再二次动画
+    const loadingSwap = lastPageKey === `game:${state.gameSlug}:loading`;
     const view = isGame ? buildGamePage(game) : buildHomePage();
-    if (animate) view.classList.add('page-enter');
-    els.main.replaceChildren(view);
-    lastPageKey = pageKey;
-    if (viewChanged) {
-      els.main.scrollTop = 0;
-      lastView = viewKey;
-    } else {
-      els.main.scrollTop = scrolled;
-      const content = els.main.querySelector('.workspace-content');
-      if (content) content.scrollTop = contentScrolled;
-      const panel = els.main.querySelector('.workspace-content > .content-panel');
-      if (panel) panel.scrollTop = panelScrolled;
-      const downloads = els.main.querySelector('.download-list');
-      if (downloads) downloads.scrollTop = downloadsScrolled;
-    }
+    const request = animate && !loadingSwap ? pendingPageTransition : null;
+    pendingPageTransition = null;
 
-    renderTabs();
-    if (!isGame) filterGameCards();
-    if (isGame && state.stage === 'workspace' && state.section === 'mods') applyModsFilter();
+    const applyView = () => {
+      els.main.replaceChildren(view);
+      lastPageKey = pageKey;
+      if (viewChanged) {
+        const saved = viewScrollMemory.get(viewKey);
+        els.main.scrollTop = (saved && saved.main) || 0;
+        lastView = viewKey;
+        if (saved && saved.inner && saved.inner.length) {
+          // 列表内容可能异步才铺开，恢复不完整就隔一小会儿再试几次
+          const tryRestore = (tries) => {
+            if (lastView !== viewKey) return;
+            if (restoreScrollPositions(saved.inner) >= saved.inner.length) return;
+            if (tries <= 0) return;
+            setTimeout(() => tryRestore(tries - 1), 80);
+          };
+          tryRestore(15);
+          if (saved.main) {
+            requestAnimationFrame(() => {
+              if (lastView === viewKey && els.main.scrollTop !== saved.main) {
+                els.main.scrollTop = saved.main;
+              }
+            });
+          }
+        } else if (saved && saved.main) {
+          // 新建的 DOM 高度可能还没稳定，下一帧再补一次，避免被钳制成 0
+          requestAnimationFrame(() => {
+            if (lastView === viewKey && els.main.scrollTop !== saved.main) {
+              els.main.scrollTop = saved.main;
+            }
+          });
+        }
+      } else {
+        els.main.scrollTop = scrolled;
+        const content = els.main.querySelector('.workspace-content');
+        if (content) content.scrollTop = contentScrolled;
+        const panel = els.main.querySelector('.workspace-content > .content-panel');
+        if (panel) panel.scrollTop = panelScrolled;
+        const downloads = els.main.querySelector('.download-list');
+        if (downloads) downloads.scrollTop = downloadsScrolled;
+      }
+
+      renderTabs();
+      if (!isGame) filterGameCards();
+      if (isGame && state.stage === 'workspace' && state.section === 'mods') applyModsFilter();
+    };
+
+    if (animate && !loadingSwap && typeof document.startViewTransition === 'function') {
+      // 安卓式容器变换：点击的卡片放大成页面，关闭时缩回卡片；再次操作可打断
+      playPageTransition(request, view, applyView);
+    } else {
+      applyView();
+    }
   }
 
   function buildHomePage() {
@@ -720,7 +1087,24 @@
     const games = sortedGames(state.games);
     const gameById = new Map(games.map((game) => [game.identifier, game]));
     const newIds = state.newGames instanceof Set ? state.newGames : new Set();
-    const favorites = games.filter((game) => state.settings.favorites.includes(game.identifier));
+    // 收藏按「最近打开」排序：打开过的越近越靠前，没打开过的按名字
+    const recentOrder = new Map(
+      (Array.isArray(state.settings.recentGames) ? state.settings.recentGames : []).map(
+        (slug, index) => [slug, index]
+      )
+    );
+    const favorites = games
+      .filter((game) => state.settings.favorites.includes(game.identifier))
+      .sort((a, b) => {
+        const rankA = recentOrder.has(a.identifier)
+          ? recentOrder.get(a.identifier)
+          : Number.MAX_SAFE_INTEGER;
+        const rankB = recentOrder.has(b.identifier)
+          ? recentOrder.get(b.identifier)
+          : Number.MAX_SAFE_INTEGER;
+        if (rankA !== rankB) return rankA - rankB;
+        return collator.compare(a.name, b.name);
+      });
     const favoriteIds = new Set(favorites.map((game) => game.identifier));
 
     // 最新上架：接口顺序前 12 个 + 本次新出现的游戏；收藏已经在最上面，这里不重复
@@ -897,13 +1281,18 @@
         'aria-label': `打开 ${game.name}`,
         dataset: {
           slug: game.identifier,
-          search: `${game.name} ${game.identifier}`.toLowerCase()
+          // 搜索同时匹配备注名、游戏原名和标识
+          search: `${gameDisplayName(game)} ${game.name} ${game.identifier}`.toLowerCase()
         },
-        onclick: () => openGame(game.identifier),
+        onclick: () => {
+          requestOpenTransition(card);
+          openGame(game.identifier);
+        },
         onkeydown: (event) => {
           if (event.target !== event.currentTarget) return;
           if (event.key === 'Enter' || event.key === ' ') {
             event.preventDefault();
+            requestOpenTransition(card);
             openGame(game.identifier);
           }
         }
@@ -912,7 +1301,7 @@
       h(
         'div',
         { class: 'game-info' },
-        h('div', { class: 'game-name', text: game.name }),
+        h('div', { class: 'game-name', text: gameDisplayName(game) }),
         h(
           'div',
           { class: 'game-id' },
@@ -983,7 +1372,25 @@
         h(
           'div',
           { class: 'game-head-text' },
-          h('h1', { text: game.name }),
+          h(
+            'div',
+            { class: 'game-title-row' },
+            h('h1', { text: gameDisplayName(game) }),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'game-remark-btn',
+                title: '编辑备注名',
+                'aria-label': '编辑备注名',
+                onclick: (event) => {
+                  event.stopPropagation();
+                  startGameRemarkEdit(game, event.currentTarget.closest('.game-title-row'));
+                }
+              },
+              icon('edit', 'icon-sm')
+            )
+          ),
           h('div', {
             class: 'game-head-meta',
             text: `${game.identifier} · Thunderstore 社区`
@@ -1049,9 +1456,19 @@
           { class: 'gate-actions' },
           h(
             'button',
-            { type: 'button', class: 'btn small', onclick: () => importProfileArchive(game) },
+            { type: 'button', class: 'btn small primary', onclick: createProfile },
+            icon('plus', 'icon-sm'),
+            '新建配置'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'btn small',
+              onclick: () => openProfileImportSource(game)
+            },
             icon('package', 'icon-sm'),
-            '导入配置 (.r2z)'
+            '导入配置'
           )
         )
       )
@@ -1080,23 +1497,27 @@
 
     for (const profile of state.profiles) {
       const isLastUsed = profile.id === lastUsed;
-      grid.append(
-        h(
-          'div',
-          {
-            class: 'profile-card',
-            role: 'button',
-            tabindex: '0',
-            'aria-label': `进入配置 ${profile.name}`,
-            onclick: () => enterProfile(profile.id),
-            onkeydown: (event) => {
-              if (event.target !== event.currentTarget) return;
-              if (event.key === 'Enter' || event.key === ' ') {
-                event.preventDefault();
-                enterProfile(profile.id);
-              }
-            }
+      const card = h(
+        'div',
+        {
+          class: 'profile-card',
+          role: 'button',
+          tabindex: '0',
+          'aria-label': `进入配置 ${profile.name}`,
+          dataset: { profileId: String(profile.id) },
+          onclick: () => {
+            requestOpenTransition(card);
+            enterProfile(profile.id);
           },
+          onkeydown: (event) => {
+            if (event.target !== event.currentTarget) return;
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault();
+              requestOpenTransition(card);
+              enterProfile(profile.id);
+            }
+          }
+        },
           h(
             'div',
             { class: 'profile-card-top' },
@@ -1143,29 +1564,9 @@
             },
             icon('trash', 'icon-sm')
           )
-        )
       );
+      grid.append(card);
     }
-
-    grid.append(
-      h(
-        'div',
-        {
-          class: 'profile-card is-new',
-          role: 'button',
-          tabindex: '0',
-          onclick: createProfile,
-          onkeydown: (event) => {
-            if (event.key === 'Enter' || event.key === ' ') {
-              event.preventDefault();
-              createProfile();
-            }
-          }
-        },
-        h('span', { class: 'new-plus' }, icon('plus')),
-        h('span', { text: '新建配置' })
-      )
-    );
 
     section.append(grid);
     return section;
@@ -1177,7 +1578,7 @@
 
     const profileDownloads = downloadsForCurrentProfile();
     // 数量元素始终保留（先渲染空字符串），列表加载/后台刷新完成后就地填充，
-    // 和 r2modman 侧边栏使用派生计数一样，避免数字停留在上一次渲染的快照
+    // 使用派生计数，避免数字停留在上一次渲染的快照
     const browserCount =
       state.browser.slug === game.identifier && state.browser.packages.length > 0
         ? String(state.browser.packages.length)
@@ -1216,9 +1617,9 @@
           {
             type: 'button',
             class: 'back-btn compact',
-            title: '返回游戏库',
-            'aria-label': '返回游戏库',
-            onclick: goHome
+            title: '返回配置选择',
+            'aria-label': '返回配置选择',
+            onclick: switchProfile
           },
           icon('arrowLeft', 'icon-sm')
         ),
@@ -1226,7 +1627,33 @@
         h(
           'div',
           { class: 'sidebar-game-text' },
-          h('strong', { class: 'sidebar-game-name', text: game.name, title: game.name }),
+          h(
+            'div',
+            { class: 'sidebar-game-name-row' },
+            h('strong', {
+              class: 'sidebar-game-name',
+              text: gameDisplayName(game),
+              title: game.name
+            }),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'sidebar-remark-btn',
+                title: '编辑备注名',
+                'aria-label': '编辑备注名',
+                onclick: (event) => {
+                  event.stopPropagation();
+                  startGameRemarkEdit(
+                    game,
+                    event.currentTarget.closest('.sidebar-game-name-row'),
+                    { inputClass: 'is-sidebar' }
+                  );
+                }
+              },
+              icon('edit', 'icon-sm')
+            )
+          ),
           h('span', { class: 'sidebar-game-meta', text: game.identifier })
         )
       ),
@@ -1255,17 +1682,15 @@
       ),
       h(
         'div',
-        { class: 'sidebar-profile' },
+        { class: 'sidebar-launch-card' },
+        h(
+          'div',
+          { class: 'sidebar-profile' },
         h('div', { class: 'sidebar-label', text: '当前配置' }),
         h(
           'div',
           { class: 'sidebar-profile-row' },
-          h('strong', { class: 'sidebar-profile-name', text: profile.name }),
-          h(
-            'button',
-            { type: 'button', class: 'ghost-inline', onclick: switchProfile },
-            '切换'
-          )
+          h('strong', { class: 'sidebar-profile-name', text: profile.name })
         ),
         h('div', {
           class: 'sidebar-profile-loader',
@@ -1306,6 +1731,7 @@
           '启动原版'
         ),
         h('span', { class: 'launch-hint', text: launchModeLabel })
+      )
       ),
       h(
         'nav',
@@ -1333,6 +1759,16 @@
             { type: 'button', class: 'ghost-inline', onclick: () => copyProfilePath(profile) },
             icon('copy', 'icon-sm'),
             '复制路径'
+          ),
+          h(
+            'button',
+            {
+              type: 'button',
+              class: 'ghost-inline',
+              onclick: () => openDesktopShortcutModal(game, profile)
+            },
+            icon('desktop', 'icon-sm'),
+            '添加到桌面'
           )
         )
       )
@@ -1349,7 +1785,8 @@
       'div',
       { class: 'workspace-shell' },
       sidebar,
-      h('div', { class: 'workspace-content' }, content)
+      h('div', { class: 'workspace-content' }, content),
+      buildWorkspaceStatusBar()
     );
 
     // 该标签页的启动提示（切走再切回来仍然保留，直到手动关闭）
@@ -1383,14 +1820,164 @@
     );
   }
 
+  /* ---------- Workspace status bar ---------- */
+
+  function buildWorkspaceStatusBar() {
+    // 只展示正在进行的任务，其余隐藏；所有条目靠左排列
+    const fetchText = h('span', { class: 'workspace-status-text' });
+    const fetchFill = h('span', { class: 'workspace-status-fill' });
+    const fetchTrack = h('span', { class: 'workspace-status-track' }, fetchFill);
+    const fetchItem = h(
+      'div',
+      { class: 'workspace-status-item is-hidden' },
+      h('span', { class: 'workspace-status-label', text: '模组列表' }),
+      fetchText,
+      fetchTrack
+    );
+
+    const downloadText = h('span', { class: 'workspace-status-text' });
+    const downloadFill = h('span', { class: 'workspace-status-fill' });
+    const downloadTrack = h('span', { class: 'workspace-status-track' }, downloadFill);
+    const downloadItem = h(
+      'div',
+      { class: 'workspace-status-item is-hidden' },
+      h('span', { class: 'workspace-status-label', text: '下载' }),
+      downloadText,
+      downloadTrack
+    );
+
+    const bar = h('div', { class: 'workspace-statusbar' }, fetchItem, downloadItem);
+
+    workspaceStatus = {
+      bar,
+      fetchItem,
+      fetchText,
+      fetchFill,
+      fetchTrack,
+      downloadItem,
+      downloadText,
+      downloadFill,
+      downloadTrack
+    };
+    updateWorkspaceStatus();
+    return bar;
+  }
+
+  // 进入配置时强制向 Thunderstore 获取一次最新模组列表，并把百分比写进状态栏
+  async function startWorkspaceModRefresh(slug) {
+    if (!slug) return;
+    if (state.modFetch.game === slug && state.modFetch.active) return;
+
+    state.modFetch = {
+      game: slug,
+      active: true,
+      percent: 0,
+      label: '正在获取模组列表',
+      error: null,
+      updatedAt: 0
+    };
+    updateWorkspaceStatus();
+
+    try {
+      await remotePackagesFor(slug, { force: true });
+      if (state.modFetch.game !== slug) return;
+      const entry = remotePackageStore.get(slug);
+      const failed = !entry || entry.stale;
+      const failText = entry ? '获取失败，显示本地缓存' : '获取模组列表失败';
+      state.modFetch = {
+        game: slug,
+        active: false,
+        percent: failed ? state.modFetch.percent : 100,
+        label: failed ? failText : '模组列表已更新',
+        error: failed ? failText : null,
+        updatedAt: Date.now()
+      };
+      updateWorkspaceStatus();
+
+      // 刷新完成后重新比对已安装 Mod 的更新状态
+      if (state.gameSlug === slug && state.stage === 'workspace' && state.section === 'mods') {
+        render();
+      }
+    } catch (error) {
+      if (state.modFetch.game !== slug) return;
+      state.modFetch = {
+        ...state.modFetch,
+        active: false,
+        error: errorText(error)
+      };
+      updateWorkspaceStatus();
+    }
+  }
+
+  function handleModFetchProgress(info) {
+    if (!info || !info.game || state.gameSlug !== info.game) return;
+    const percent = Math.max(0, Math.min(1, Number(info.percent) || 0));
+    state.modFetch = {
+      game: info.game,
+      active: percent < 1,
+      percent,
+      label: String(info.label || '正在获取模组列表'),
+      error: null,
+      updatedAt: percent >= 1 ? Date.now() : state.modFetch.updatedAt
+    };
+    updateWorkspaceStatus();
+  }
+
+  function updateWorkspaceStatus() {
+    if (!workspaceStatus) return;
+
+    const {
+      fetchItem,
+      fetchText,
+      fetchFill,
+      fetchTrack,
+      downloadItem,
+      downloadText,
+      downloadFill,
+      downloadTrack
+    } = workspaceStatus;
+    const fetch = state.modFetch;
+    const fetchCurrent = fetch.game && fetch.game === state.gameSlug;
+    const fetchActive = fetchCurrent && fetch.active;
+
+    // 没有正在进行的获取任务就整项隐藏
+    fetchItem.classList.toggle('is-hidden', !fetchActive);
+    if (fetchActive) {
+      const percent = Math.round((fetch.percent || 0) * 100);
+      fetchText.textContent = `${fetch.label || '正在获取模组列表'} · ${percent}%`;
+      fetchTrack.classList.remove('is-hidden');
+      fetchFill.style.width = `${percent}%`;
+    }
+
+    const activeTasks = downloadsForCurrentProfile().filter((task) =>
+      ACTIVE_DOWNLOAD_STATES.has(task.status)
+    );
+    const allPaused = activeTasks.every((task) => task.status === 'paused');
+
+    // 没有进行中的下载就整项隐藏
+    downloadItem.classList.toggle('is-hidden', activeTasks.length === 0);
+    if (activeTasks.length > 0) {
+      const total = activeTasks.reduce(
+        (sum, task) => sum + Math.min(1, Math.max(0, task.progress || 0)),
+        0
+      );
+      const percent = Math.round((total / activeTasks.length) * 100);
+      downloadText.textContent = allPaused
+        ? `已暂停 · ${percent}%（${activeTasks.length} 项）`
+        : `下载中 · ${percent}%（${activeTasks.length} 项）`;
+      downloadTrack.classList.remove('is-hidden');
+      downloadFill.style.width = `${percent}%`;
+    }
+  }
+
   function buildModsPanel(profile) {
     const panel = h(
       'section',
-      { class: 'panel content-panel' },
+      { class: 'panel content-panel page-panel' },
       h(
         'div',
         { class: 'content-head' },
-        h('h2', { text: '模组' }),
+        h('h2', { text: '已安装模组' }),
         h('span', { class: 'content-count', text: `${profile.mods.length} 个` })
       )
     );
@@ -1399,9 +1986,13 @@
       panel.append(
         h(
           'div',
-          { class: 'content-empty' },
-          h('p', { text: '这个配置还没有安装 Mod。' }),
-          h('span', { text: '从左侧「下载模组」开始添加，安装后会显示在这里。' })
+          { class: 'page-body' },
+          h(
+            'div',
+            { class: 'content-empty' },
+            h('p', { text: '这个配置还没有安装 Mod。' }),
+            h('span', { text: '从左侧「获取模组」开始添加，安装后会显示在这里。' })
+          )
         )
       );
       return panel;
@@ -1455,17 +2046,19 @@
     panel.append(
       h(
         'div',
-        { class: 'browser-filters mods-toolbar' },
+        { class: 'browser-filters mods-toolbar page-toolbar' },
         h('div', { class: 'browser-search' }, icon('search', 'icon-sm'), searchInput),
         sortSelect
       )
     );
 
+    const body = h('div', { class: 'page-body' });
+    panel.append(body);
+
     // 模组更新提示：进入列表（或自动刷新）时和 Thunderstore 的最新版本比对一次
     const updateHost = h('div', { class: 'mods-update-host' });
-    panel.append(updateHost);
+    body.append(updateHost);
     const slug = state.gameSlug;
-    const refreshUpdates = shouldRefreshUpdateCheck(slug);
 
     // 先用已有缓存秒出更新状态，别让网络刷新拖着「更新」按钮不显示
     checkModUpdates(slug, profile).then((updates) => {
@@ -1495,21 +2088,22 @@
       }
     });
 
-    // 到了该刷新的时候再后台拉一次列表，完成后重绘，更新状态不会因为网络慢而延迟
-    if (refreshUpdates) {
-      remotePackagesFor(slug, { force: true })
-        .then(() => {
-          if (state.gameSlug !== slug || state.profileId !== profile.id) return;
-          if (state.view === 'game' && state.stage === 'workspace' && state.section === 'mods') {
-            render();
-          }
-        })
-        .catch(() => {});
-    }
+    // 缓存过期时后台拉一次列表（与打开游戏、切换页面共用同一个请求），完成后重绘，
+    // 更新状态不会因为网络慢而延迟；缓存新鲜时完全不联网。
+    remotePackagesAfterRefresh(slug)
+      .then((refreshed) => {
+        if (!refreshed) return;
+        if (state.gameSlug !== slug || state.profileId !== profile.id) return;
+        if (state.view === 'game' && state.stage === 'workspace' && state.section === 'mods') {
+          render();
+        }
+      })
+      .catch(() => {});
 
     for (const mod of sortInstalledMods(profile.mods, modsView.sort)) {
       const warningText = modDependencyWarning(mod, installedByName);
       const warning = warningText ? buildModWarning(warningText) : null;
+      const missingDependencies = missingDependenciesFor(mod, installedByName);
 
       const dependencyCount = (mod.dependencies || []).length;
       const subParts = [];
@@ -1545,47 +2139,128 @@
         state: rowUpdate
       });
 
-      list.append(
+      // 缺少依赖时在右侧提供下载入口；弹窗里列出缺少的包与版本
+      const downloadDepsButton = missingDependencies.length
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'mod-deps-btn',
+              title: `下载缺失依赖：${missingDependencies
+                .map((item) => item.packageName)
+                .join('、')}`,
+              onclick: (event) => {
+                event.stopPropagation();
+                openMissingDependenciesModal(mod, missingDependencies);
+              },
+              onkeydown: (event) => event.stopPropagation()
+            },
+            icon('download', 'icon-sm'),
+            '下载依赖'
+          )
+        : null;
+
+      // 简介先显示已有文本，缺失时再从社区包信息补一次
+      const description = h('div', {
+        class: 'installed-desc',
+        text: mod.description || ''
+      });
+      if (!mod.description) {
+        description.classList.add('is-empty');
+        lookupRemotePackage(mod).then((pkg) => {
+          if (!pkg || !pkg.description || !description.isConnected) return;
+          description.textContent = pkg.description;
+          description.classList.remove('is-empty');
+        });
+      }
+
+      const websiteUrl = modWebsiteUrl(mod);
+      const externalButton = websiteUrl
+        ? h(
+            'button',
+            {
+              type: 'button',
+              class: 'installed-action',
+              title: '打开 Thunderstore 页面',
+              onclick: (event) => {
+                event.stopPropagation();
+                api.app.openExternal(websiteUrl).catch((error) => toast(errorText(error), true));
+              },
+              onkeydown: (event) => event.stopPropagation()
+            },
+            icon('thunderstore', 'icon-sm')
+          )
+        : null;
+
+      const uninstallButton = h(
+        'button',
+        {
+          type: 'button',
+          class: 'installed-action danger',
+          title: '卸载 Mod',
+          onclick: (event) => {
+            event.stopPropagation();
+            startUninstall(mod);
+          },
+          onkeydown: (event) => event.stopPropagation()
+        },
+        icon('trash', 'icon-sm')
+      );
+
+      const row = h(
+        'div',
+        {
+          class: `installed-mod is-clickable${mod.enabled ? '' : ' is-disabled'}`,
+          role: 'button',
+          tabindex: '0',
+          title: '查看 Mod 详情',
+          dataset: {
+            search: `${mod.name || ''} ${mod.key || ''} ${mod.author || ''}`.toLowerCase(),
+            modKey: String(mod.key || ''),
+            modVersion: String(mod.version || '')
+          },
+          onclick: (event) => {
+            if (event.target instanceof Element && event.target.closest('button, label, input, a')) {
+              return;
+            }
+            openInstalledModDetails(mod);
+          },
+          onkeydown: (event) => {
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            event.preventDefault();
+            openInstalledModDetails(mod);
+          }
+        },
+        buildInstalledModIcon(mod, 'installed-icon'),
         h(
           'div',
-          {
-            class: `installed-mod is-clickable${mod.enabled ? '' : ' is-disabled'}`,
-            role: 'button',
-            tabindex: '0',
-            title: '查看详细信息',
-            dataset: {
-              search: `${mod.name || ''} ${mod.key || ''} ${mod.author || ''}`.toLowerCase(),
-              modKey: String(mod.key || ''),
-              modVersion: String(mod.version || '')
-            },
-            onclick: () => openModDetail(mod),
-            onkeydown: (event) => {
-              if (event.key !== 'Enter' && event.key !== ' ') return;
-              event.preventDefault();
-              openModDetail(mod);
-            }
-          },
-          buildInstalledModIcon(mod, 'installed-icon'),
+          { class: 'installed-main' },
           h(
             'div',
-            { class: 'installed-main' },
-            h(
-              'div',
-              { class: 'installed-title-line' },
-              h('span', { class: 'installed-name', text: mod.name || '未命名 Mod' }),
-              mod.version ? h('span', { class: 'installed-version', text: `v${mod.version}` }) : null,
-              deprecatedFlag
-            ),
-            subParts.length ? h('div', { class: 'installed-sub', text: subParts.join(' · ') }) : null
+            { class: 'installed-title-line' },
+            h('span', { class: 'installed-name', text: mod.name || '未命名 Mod' }),
+            mod.version ? h('span', { class: 'installed-version', text: `v${mod.version}` }) : null,
+            deprecatedFlag
           ),
-          warning,
+          subParts.length ? h('div', { class: 'installed-sub', text: subParts.join(' · ') }) : null,
+          description
+        ),
+        warning,
+        h(
+          'div',
+          { class: 'installed-actions' },
+          downloadDepsButton,
           updateButton,
+          externalButton,
+          uninstallButton,
           buildModSwitch(mod)
         )
       );
+
+      list.append(row);
     }
-    panel.append(list);
-    panel.append(
+    body.append(list);
+    body.append(
       h('div', {
         class: 'mods-no-results is-hidden',
         id: 'mods-no-results',
@@ -1605,29 +2280,56 @@
     return panel;
   }
 
+  function parseDependencyEntry(value) {
+    const fullName = String(value || '').trim();
+    const lastDash = fullName.lastIndexOf('-');
+    if (lastDash <= 0 || lastDash >= fullName.length - 1) {
+      return { fullName, packageName: fullName, version: '' };
+    }
+    return {
+      fullName,
+      packageName: fullName.slice(0, lastDash),
+      version: fullName.slice(lastDash + 1)
+    };
+  }
+
+  // 缺失的直接依赖（已安装但被禁用 / 版本过旧不算缺失）
+  function missingDependenciesFor(mod, installedByName) {
+    const missing = [];
+    const seen = new Set();
+
+    for (const dependency of mod.dependencies || []) {
+      const info = parseDependencyEntry(dependency);
+      const key = info.packageName.toLowerCase();
+      if (!key || seen.has(key) || installedByName.has(key)) continue;
+      seen.add(key);
+      missing.push(info);
+    }
+
+    return missing;
+  }
+
   function modDependencyWarning(mod, installedByName) {
     const disabledDependencies = [];
-    const missingDependencies = [];
     const outdatedDependencies = [];
 
     for (const dependency of mod.dependencies || []) {
-      const packageName = dependencyPackageName(dependency).toLowerCase();
-      const installed = installedByName.get(packageName);
-      if (!installed) {
-        missingDependencies.push(dependencyPackageName(dependency));
-        continue;
-      }
+      const info = parseDependencyEntry(dependency);
+      const installed = installedByName.get(info.packageName.toLowerCase());
+      if (!installed) continue;
       if (!installed.enabled) {
         disabledDependencies.push(installed);
         continue;
       }
 
       // 依赖比清单声明的版本还旧时也提示：管理器不会自动升级已安装的依赖
-      const text = String(dependency || '');
-      const declared = text.slice(text.lastIndexOf('-') + 1);
-      if (declared && installed.version && compareVersions(installed.version, declared) < 0) {
+      if (
+        info.version &&
+        installed.version &&
+        compareVersions(installed.version, info.version) < 0
+      ) {
         outdatedDependencies.push(
-          `${installed.name || installed.key}（需要 v${declared}，当前 v${installed.version}）`
+          `${installed.name || installed.key}（需要 v${info.version}，当前 v${installed.version}）`
         );
       }
     }
@@ -1635,7 +2337,8 @@
     const uniqueDependencies = [
       ...new Map(disabledDependencies.map((item) => [item.key, item])).values()
     ];
-    const missingNames = [...new Set(missingDependencies)].join('、');
+    const missing = missingDependenciesFor(mod, installedByName);
+    const missingNames = [...new Set(missing.map((item) => item.packageName))].join('、');
     const dependencyNames = uniqueDependencies.map((item) => item.name).join('、');
 
     if (missingNames) return `缺少依赖：${missingNames}`;
@@ -1709,8 +2412,12 @@
 
       const input = row.querySelector('.switch input');
       if (input) {
+        const switchTitle = modSwitchTitle(mod);
         input.disabled = isModBusy(mod.key);
         input.checked = mod.enabled;
+        input.setAttribute('aria-label', switchTitle);
+        const switchLabel = row.querySelector('.switch');
+        if (switchLabel) switchLabel.title = switchTitle;
       }
 
       // 依赖的启用状态可能变化，同步依赖警告
@@ -1722,7 +2429,7 @@
         warning.title = warningText;
         warning.setAttribute('aria-label', warningText);
       } else {
-        const anchor = row.querySelector('.mod-update-btn') || row.querySelector('.switch');
+        const anchor = row.querySelector('.installed-actions') || row.querySelector('.switch');
         if (anchor) row.insertBefore(buildModWarning(warningText), anchor);
       }
     }
@@ -1731,15 +2438,18 @@
   }
 
   function dependencyPackageName(value) {
-    const text = String(value || '');
-    const lastDash = text.lastIndexOf('-');
-    return lastDash > 0 ? text.slice(0, lastDash) : text;
+    return parseDependencyEntry(value).packageName;
+  }
+
+  function modSwitchTitle(mod) {
+    return `${mod.enabled ? '禁用' : '启用'} ${mod.name || '该 Mod'}`;
   }
 
   function buildModSwitch(mod) {
+    const switchTitle = modSwitchTitle(mod);
     const input = h('input', {
       type: 'checkbox',
-      'aria-label': `${mod.name} 启用状态`
+      'aria-label': switchTitle
     });
     input.checked = mod.enabled;
     // 下载/安装中切换开关会和落盘抢同一批文件，先把开关锁住
@@ -1750,8 +2460,18 @@
       input.disabled = true;
 
       try {
-        await api.profiles.toggleMod(state.gameSlug, state.profileId, mod.key, enabled);
+        const result = await api.profiles.toggleMod(state.gameSlug, state.profileId, mod.key, enabled);
         input.disabled = isModBusy(mod.key);
+
+        const affected = Array.isArray(result && result.affected) ? result.affected : [];
+        if (affected.length > 0) {
+          const names = affected
+            .slice(0, 3)
+            .map((item) => item.name || item.key)
+            .join('、');
+          const suffix = affected.length > 3 ? ` 等 ${affected.length} 个` : '';
+          toast(`${enabled ? '已同时启用' : '已同时禁用'}：${names}${suffix}`);
+        }
       } catch (error) {
         input.checked = !enabled;
         input.disabled = false;
@@ -1763,11 +2483,974 @@
       'label',
       {
         class: 'switch',
+        title: switchTitle,
         onclick: (event) => event.stopPropagation(),
         onkeydown: (event) => event.stopPropagation()
       },
       input,
       h('span', { class: 'switch-track' })
+    );
+  }
+
+  // 缺失依赖确认窗口：列出缺少的包与声明版本，确认后按对应版本逐个加入下载队列
+  function openMissingDependenciesModal(mod, missingDependencies) {
+    if (!missingDependencies || missingDependencies.length === 0) return;
+    const game = state.gameSlug;
+    const profileId = state.profileId;
+    if (!game || !profileId) return;
+
+    let closed = false;
+    const rows = missingDependencies.map((dep) =>
+      h(
+        'div',
+        { class: 'missing-dep-row' },
+        h(
+          'div',
+          { class: 'missing-dep-info' },
+          h('div', {
+            class: 'missing-dep-name',
+            text: dep.packageName,
+            title: dep.fullName
+          }),
+          h('div', {
+            class: 'missing-dep-version',
+            text: dep.version ? `需要 v${dep.version}` : '未指定版本'
+          })
+        ),
+        h('span', { class: 'missing-dep-state', text: '缺失' })
+      )
+    );
+
+    const downloadButton = h(
+      'button',
+      { type: 'button', class: 'btn primary' },
+      '下载依赖'
+    );
+
+    const overlay = h(
+      'div',
+      {
+        class: 'modal-overlay',
+        onmousedown: (event) => {
+          if (event.target === overlay) close();
+        }
+      },
+      h(
+        'div',
+        { class: 'modal missing-deps-modal' },
+        h('h2', { text: '下载缺失依赖' }),
+        h('p', {
+          class: 'missing-deps-hint',
+          text: `${mod.name || mod.key || '该 Mod'} 缺少以下依赖，是否按对应版本下载？`
+        }),
+        h('div', { class: 'missing-deps-list' }, ...rows),
+        h(
+          'div',
+          { class: 'modal-actions' },
+          h('button', { type: 'button', class: 'btn', onclick: () => close() }, '取消'),
+          downloadButton
+        )
+      )
+    );
+
+    function close() {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener('keydown', onKeyDown);
+      overlay.remove();
+    }
+
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') close();
+    };
+
+    async function startDownload() {
+      downloadButton.disabled = true;
+      downloadButton.textContent = '准备中…';
+
+      let packageMap = new Map();
+      try {
+        packageMap = await remotePackagesForGame();
+      } catch {
+        // 下面会按每项逐个提示未找到
+      }
+
+      const versionsCache = new Map();
+      const failures = [];
+      let started = 0;
+      let firstTaskId = null;
+
+      for (const dep of missingDependencies) {
+        const pkg = packageMap.get(dep.packageName.toLowerCase());
+        if (!pkg || !pkg.uuid) {
+          failures.push(`${dep.packageName}（未找到）`);
+          continue;
+        }
+
+        let versionNumber = dep.version || String(pkg.version || '');
+        if (!versionNumber) {
+          failures.push(`${dep.packageName}（无可用版本）`);
+          continue;
+        }
+
+        if (dep.version) {
+          try {
+            let data = versionsCache.get(pkg.uuid);
+            if (!data) {
+              data = await api.mods.versions(game, pkg.uuid);
+              versionsCache.set(pkg.uuid, data);
+            }
+            const versions = Array.isArray(data && data.versions) ? data.versions : [];
+            const match = versions.find(
+              (version) => String(version.versionNumber) === String(dep.version)
+            );
+            if (!match) {
+              failures.push(`${dep.packageName} v${dep.version}（版本不可用）`);
+              continue;
+            }
+            versionNumber = match.versionNumber;
+          } catch {
+            failures.push(`${dep.packageName}（获取版本失败）`);
+            continue;
+          }
+        }
+
+        try {
+          const task = await api.downloads.start({
+            game,
+            profileId,
+            uuid: pkg.uuid,
+            versionNumber,
+            name: pkg.name || dep.packageName
+          });
+          if (!state.downloads.some((item) => item.id === task.id)) {
+            state.downloads = [task, ...state.downloads];
+          }
+          if (!firstTaskId) firstTaskId = task.id;
+          started += 1;
+        } catch {
+          failures.push(`${dep.packageName}（下载启动失败）`);
+        }
+      }
+
+      close();
+      onDownloadsUpdated();
+
+      if (started === 1 && firstTaskId) {
+        openDownloadUi(firstTaskId);
+      } else if (started > 1 && state.settings.showDownloadDialog !== false) {
+        openDownloadsOverview();
+      }
+
+      if (failures.length > 0) {
+        const shown = failures.slice(0, 3).join('、');
+        toast(
+          `部分依赖无法下载：${shown}${failures.length > 3 ? ` 等 ${failures.length} 个` : ''}`,
+          true
+        );
+      }
+    }
+
+    downloadButton.addEventListener('click', () => startDownload());
+    document.addEventListener('keydown', onKeyDown);
+    els.modalRoot.append(overlay);
+  }
+
+  // 已安装 Mod 详情：完整描述 + 依赖的名称、图标、描述和安装状态
+  function openInstalledModDetails(mod) {
+    const profile = profileById(state.profileId);
+    if (!profile) return;
+
+    const installedByName = new Map(
+      profile.mods.map((item) => [String(item.key || '').toLowerCase(), item])
+    );
+    const dependencies = (mod.dependencies || [])
+      .map(parseDependencyEntry)
+      .filter((item) => item.packageName);
+
+    const description = h('p', {
+      class: 'installed-detail-desc',
+      text: mod.description || ''
+    });
+    if (mod.description) {
+      description.textContent = mod.description;
+    } else {
+      description.classList.add('is-loading');
+      description.textContent = '正在加载描述…';
+      lookupRemotePackage(mod)
+        .then((pkg) => {
+          if (!description.isConnected) return;
+          description.classList.remove('is-loading');
+          description.textContent = (pkg && pkg.description) || '暂无描述';
+        })
+        .catch(() => {
+          if (!description.isConnected) return;
+          description.classList.remove('is-loading');
+          description.textContent = '暂无描述';
+        });
+    }
+
+    const dependencyRows = dependencies.map((dep) => {
+      const installed = installedByName.get(dep.packageName.toLowerCase()) || null;
+      const nameEl = h('span', {
+        class: 'installed-dep-name',
+        text: installed ? installed.name || installed.key : dep.packageName
+      });
+      const neededEl = h('span', {
+        class: 'installed-dep-needed',
+        text: dep.version ? `需要 v${dep.version}` : '未指定版本'
+      });
+      const descEl = h('div', {
+        class: 'installed-dep-desc',
+        text: installed && installed.description ? installed.description : '正在加载描述…'
+      });
+
+      let statusText = '缺失';
+      let statusClass = 'is-danger';
+      if (installed) {
+        if (!installed.enabled) {
+          statusText = '已禁用';
+          statusClass = 'is-muted';
+        } else if (
+          dep.version &&
+          installed.version &&
+          compareVersions(installed.version, dep.version) < 0
+        ) {
+          statusText = `需更新到 v${dep.version}`;
+        } else {
+          statusText = `已安装${installed.version ? ` v${installed.version}` : ''}`;
+          statusClass = 'is-muted';
+        }
+      }
+
+      const proxy = installed || { key: dep.packageName, name: dep.packageName, icon: null };
+      const thunderstoreUrl = modWebsiteUrl({ key: dep.packageName });
+      if (!installed || !installed.description) {
+        lookupRemotePackage({ key: dep.packageName })
+          .then((pkg) => {
+            if (!pkg) {
+              if (descEl.isConnected && descEl.textContent === '正在加载描述…') {
+                descEl.textContent = '暂无描述';
+              }
+              return;
+            }
+            if (!installed && pkg.name && nameEl.isConnected) nameEl.textContent = pkg.name;
+            if (descEl.isConnected) descEl.textContent = pkg.description || '暂无描述';
+          })
+          .catch(() => {
+            if (descEl.isConnected && descEl.textContent === '正在加载描述…') {
+              descEl.textContent = '暂无描述';
+            }
+          });
+      }
+
+      return h(
+        'div',
+        { class: 'installed-dep-row' },
+        buildInstalledModIcon(proxy, 'installed-dep-icon'),
+        h(
+          'div',
+          { class: 'installed-dep-info' },
+          h('div', { class: 'installed-dep-title' }, nameEl, neededEl),
+          descEl
+        ),
+        h('span', { class: `installed-dep-status ${statusClass}`, text: statusText }),
+        // 每个依赖都能直接跳到它的 Thunderstore 页面
+        thunderstoreUrl
+          ? h(
+              'button',
+              {
+                type: 'button',
+                class: 'installed-dep-open',
+                title: '在 Thunderstore 中打开',
+                'aria-label': `在 Thunderstore 中打开 ${dep.packageName}`,
+                onclick: () => {
+                  api.app
+                    .openExternal(thunderstoreUrl)
+                    .catch((error) => toast(errorText(error), true));
+                }
+              },
+              icon('external', 'icon-sm')
+            )
+          : null
+      );
+    });
+
+    const metaParts = [];
+    if (mod.version) metaParts.push(`v${mod.version}`);
+    if (mod.author) metaParts.push(mod.author);
+    const websiteUrl = modWebsiteUrl(mod);
+
+    let closed = false;
+    const overlay = h(
+      'div',
+      {
+        class: 'modal-overlay',
+        onmousedown: (event) => {
+          if (event.target === overlay) close();
+        }
+      },
+      h(
+        'div',
+        { class: 'modal installed-detail-modal' },
+        h(
+          'div',
+          { class: 'installed-detail-head' },
+          buildInstalledModIcon(mod, 'installed-detail-icon'),
+          h(
+            'div',
+            { class: 'installed-detail-title' },
+            h(
+              'div',
+              { class: 'installed-detail-name-line' },
+              h('h2', { text: mod.name || '未命名 Mod' }),
+              h('span', {
+                class: `installed-detail-state ${mod.enabled ? 'is-enabled' : 'is-muted'}`,
+                text: mod.enabled ? '已启用' : '已禁用'
+              })
+            ),
+            metaParts.length > 0
+              ? h('p', { class: 'installed-detail-sub', text: metaParts.join(' · ') })
+              : null
+          )
+        ),
+        h(
+          'div',
+          { class: 'installed-detail-body' },
+          h(
+            'section',
+            { class: 'installed-detail-section' },
+            h('div', { class: 'mod-detail-label', text: '描述' }),
+            description
+          ),
+          h(
+            'section',
+            { class: 'installed-detail-section' },
+            h('div', {
+              class: 'mod-detail-label',
+              text: `依赖 ${dependencies.length}`
+            }),
+            dependencies.length > 0
+              ? h('div', { class: 'installed-deps' }, ...dependencyRows)
+              : h('p', { class: 'installed-detail-empty', text: '该 Mod 没有声明依赖。' })
+          )
+        ),
+        h(
+          'div',
+          { class: 'modal-actions' },
+          websiteUrl
+            ? h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'btn',
+                  onclick: () => {
+                    api.app
+                      .openExternal(websiteUrl)
+                      .catch((error) => toast(errorText(error), true));
+                  }
+                },
+                '打开 Thunderstore'
+              )
+            : null,
+          h('button', { type: 'button', class: 'btn', onclick: () => close() }, '关闭')
+        )
+      )
+    );
+
+    function close() {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener('keydown', onKeyDown);
+      overlay.remove();
+    }
+
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') close();
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    els.modalRoot.append(overlay);
+  }
+
+  let startupUpdateCheckStarted = false;
+
+  // 应用更新状态：弹窗只是这份状态的视图，关闭弹窗不会中断后台下载
+  const updateState = {
+    info: null,
+    status: 'idle', // idle | downloading | ready | error
+    percent: 0,
+    transferred: 0,
+    total: 0,
+    bytesPerSecond: 0,
+    version: '',
+    message: '',
+    modal: null
+  };
+
+  function resetUpdateProgress() {
+    updateState.percent = 0;
+    updateState.transferred = 0;
+    updateState.total = 0;
+    updateState.bytesPerSecond = 0;
+  }
+
+  // 更新状态变化时，同时刷新弹窗、标题栏下载进度和下载总览
+  function syncUpdateViews() {
+    if (updateState.modal) updateState.modal.sync();
+    updateDownloadsBadge();
+    updateDownloadsTitleProgress();
+    renderDownloadsOverview();
+  }
+
+  async function startAppUpdateDownload() {
+    updateState.status = 'downloading';
+    updateState.message = '';
+    resetUpdateProgress();
+    syncUpdateViews();
+
+    try {
+      const result = await api.app.downloadUpdate();
+      if (result && result.ready) {
+        updateState.status = 'ready';
+        updateState.percent = 100;
+        updateState.version = String(result.version || updateState.version);
+        syncUpdateViews();
+      } else if (result && result.upToDate) {
+        updateState.status = 'idle';
+        syncUpdateViews();
+        toast('当前已是最新版本');
+      }
+    } catch (error) {
+      updateState.status = 'error';
+      updateState.message = errorText(error);
+      syncUpdateViews();
+    }
+  }
+
+  async function installAppUpdate() {
+    try {
+      return await api.app.installUpdate();
+    } catch (error) {
+      updateState.status = 'error';
+      updateState.message = errorText(error);
+      syncUpdateViews();
+      return null;
+    }
+  }
+
+  function handleUpdateProgress(progress) {
+    if (!progress) return;
+    updateState.status = 'downloading';
+    updateState.percent = Math.max(0, Math.min(100, Number(progress.percent) || 0));
+    updateState.transferred = Number(progress.transferred) || 0;
+    updateState.total = Number(progress.total) || 0;
+    updateState.bytesPerSecond = Number(progress.bytesPerSecond) || 0;
+    syncUpdateViews();
+  }
+
+  function handleUpdateDownloaded(payload) {
+    updateState.status = 'ready';
+    updateState.percent = 100;
+    updateState.message = '';
+    updateState.version = String((payload && payload.version) || updateState.version || '');
+    // 不再强制重新弹窗：完成状态保留在标题栏「下载」里，用户自己选择何时安装
+    syncUpdateViews();
+  }
+
+  function handleUpdateError(payload) {
+    updateState.status = 'error';
+    updateState.message = String((payload && payload.message) || '下载更新失败');
+    syncUpdateViews();
+    if (!updateState.modal) toast(updateState.message, true);
+  }
+
+  // 每次打开应用静默检查一次；只有发现新版本才弹窗，网络失败不打扰用户
+  async function maybeAutoCheckUpdate() {
+    if (startupUpdateCheckStarted) return;
+    startupUpdateCheckStarted = true;
+    if (typeof api.app.checkUpdate !== 'function') return;
+
+    try {
+      const info = await api.app.checkUpdate();
+      if (info && info.available) openAppUpdateModal(info);
+    } catch {
+      // 启动检查失败时保持静默，用户可在「关于」页手动检查
+    }
+  }
+
+  function markdownAnchor(url, label) {
+    const anchor = h('a', {
+      href: url,
+      rel: 'noreferrer noopener',
+      title: url
+    });
+    appendMarkdownInline(anchor, label);
+    anchor.addEventListener('click', (event) => {
+      event.preventDefault();
+      api.app.openExternal(url).catch((error) => toast(errorText(error), true));
+    });
+    return anchor;
+  }
+
+  // 轻量 Markdown：只生成 DOM 节点，不解析原始 HTML，避免 Release 说明注入脚本
+  function appendMarkdownInline(parent, value) {
+    const pattern =
+      /`[^`\n]+`|!?\[[^\]]*\]\(https?:\/\/[^)\s]+\)|\*\*[^*]+\*\*|__[^_]+__|~~[^~]+~~|\*[^*\s][^*]*\*|_[^_\s][^_]*_|<https?:\/\/[^>\s]+>/g;
+    const text = String(value || '');
+    let last = 0;
+    let match;
+
+    while ((match = pattern.exec(text))) {
+      if (match.index > last) {
+        parent.append(document.createTextNode(text.slice(last, match.index)));
+      }
+
+      const token = match[0];
+      if (token.startsWith('`')) {
+        parent.append(h('code', { text: token.slice(1, -1) }));
+      } else if (/^!?\[[^\]]*\]\(https?:\/\//.test(token)) {
+        const parsed = /^(!?)\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)$/.exec(token);
+        if (parsed) parent.append(markdownAnchor(parsed[3], parsed[2] || parsed[3]));
+        else parent.append(document.createTextNode(token));
+      } else if (token.startsWith('**') || token.startsWith('__')) {
+        const strong = h('strong');
+        appendMarkdownInline(strong, token.slice(2, -2));
+        parent.append(strong);
+      } else if (token.startsWith('~~')) {
+        const deleted = h('del');
+        appendMarkdownInline(deleted, token.slice(2, -2));
+        parent.append(deleted);
+      } else if (token.startsWith('*') || token.startsWith('_')) {
+        const emphasis = h('em');
+        appendMarkdownInline(emphasis, token.slice(1, -1));
+        parent.append(emphasis);
+      } else if (token.startsWith('<')) {
+        const url = token.slice(1, -1);
+        parent.append(markdownAnchor(url, url));
+      } else {
+        parent.append(document.createTextNode(token));
+      }
+
+      last = pattern.lastIndex;
+    }
+
+    if (last < text.length) {
+      parent.append(document.createTextNode(text.slice(last)));
+    }
+  }
+
+  function buildMarkdown(source) {
+    const root = h('div', { class: 'markdown-body' });
+    const lines = String(source || '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n');
+    const unordered = /^\s*[-*+]\s+(.+)$/;
+    const ordered = /^\s*\d+[.)]\s+(.+)$/;
+    const isBlank = (line) => !line.trim();
+    const isBlockStart = (line) =>
+      /^\s*```/.test(line) ||
+      /^(#{1,6})\s+/.test(line) ||
+      /^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line) ||
+      /^\s*>/.test(line) ||
+      unordered.test(line) ||
+      ordered.test(line);
+
+    let index = 0;
+    while (index < lines.length) {
+      const line = lines[index];
+      if (isBlank(line)) {
+        index += 1;
+        continue;
+      }
+
+      if (/^\s*```/.test(line)) {
+        index += 1;
+        const codeLines = [];
+        while (index < lines.length && !/^\s*```\s*$/.test(lines[index])) {
+          codeLines.push(lines[index]);
+          index += 1;
+        }
+        if (index < lines.length) index += 1;
+        root.append(
+          h('pre', { class: 'markdown-code' }, h('code', { text: codeLines.join('\n') }))
+        );
+        continue;
+      }
+
+      const heading = /^(#{1,6})\s+(.+?)\s*#*\s*$/.exec(line);
+      if (heading) {
+        const level = Math.min(heading[1].length, 4);
+        const element = h(`h${level}`);
+        appendMarkdownInline(element, heading[2]);
+        root.append(element);
+        index += 1;
+        continue;
+      }
+
+      if (/^\s*(?:---+|\*\*\*+|___+)\s*$/.test(line)) {
+        root.append(h('hr'));
+        index += 1;
+        continue;
+      }
+
+      if (/^\s*>/.test(line)) {
+        const quoteLines = [];
+        while (index < lines.length && /^\s*>/.test(lines[index])) {
+          quoteLines.push(lines[index].replace(/^\s*>\s?/, ''));
+          index += 1;
+        }
+        const quote = h('blockquote');
+        const paragraph = h('p');
+        appendMarkdownInline(paragraph, quoteLines.join(' '));
+        quote.append(paragraph);
+        root.append(quote);
+        continue;
+      }
+
+      if (unordered.test(line) || ordered.test(line)) {
+        const isOrdered = ordered.test(line);
+        const list = h(isOrdered ? 'ol' : 'ul');
+        while (index < lines.length) {
+          const item = (isOrdered ? ordered : unordered).exec(lines[index]);
+          if (!item) break;
+          const listItem = h('li');
+          appendMarkdownInline(listItem, item[1]);
+          list.append(listItem);
+          index += 1;
+        }
+        root.append(list);
+        continue;
+      }
+
+      const paragraphLines = [];
+      while (index < lines.length) {
+        const current = lines[index];
+        if (isBlank(current) || isBlockStart(current)) break;
+        paragraphLines.push(current.trim());
+        index += 1;
+      }
+      if (paragraphLines.length === 0) {
+        index += 1;
+        continue;
+      }
+      const paragraph = h('p');
+      appendMarkdownInline(paragraph, paragraphLines.join(' '));
+      root.append(paragraph);
+    }
+
+    return root;
+  }
+
+  // 发现新版本：展示 Release 说明，并在软件内下载、校验、覆盖安装
+  function openAppUpdateModal(info) {
+    if (!info || !info.available) return;
+
+    updateState.info = { ...(updateState.info || {}), ...info };
+    const data = updateState.info;
+    if (!updateState.version && data.latestVersion) {
+      updateState.version = String(data.latestVersion);
+    }
+    // 弹窗已经打开时只刷新内容，避免重复叠加
+    if (updateState.modal) {
+      syncUpdateModal();
+      return;
+    }
+
+    const setupAsset =
+      (data.assets || []).find(
+        (asset) => /\.exe$/i.test(asset.name) && /setup|install/i.test(asset.name)
+      ) ||
+      (data.assets || []).find((asset) => /\.exe$/i.test(asset.name)) ||
+      null;
+    const notes = typeof data.notes === 'string' ? data.notes.trim() : '';
+    const dateText = data.publishedAt ? formatDay(data.publishedAt) : '';
+    let closed = false;
+
+    const title = h('h2', { text: '发现新版本' });
+    const hint = h('p', { class: 'app-update-hint' });
+    const progressFill = h('div', { class: 'app-update-progress-fill' });
+    const progressPercent = h('span', { text: '0%' });
+    const progressDetail = h('span', { text: '' });
+    const progress = h(
+      'div',
+      { class: 'app-update-progress is-hidden' },
+      h('div', { class: 'app-update-progress-bar' }, progressFill),
+      h('div', { class: 'app-update-progress-meta' }, progressDetail, progressPercent)
+    );
+    const laterButton = h(
+      'button',
+      { type: 'button', class: 'btn', onclick: () => close() },
+      '稍后'
+    );
+    // 需要看完整 Release 说明（或手动下载）时，直接打开对应的 GitHub 发布页
+    const releaseButton = data.releaseUrl
+      ? h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn small',
+            title: data.releaseUrl,
+            onclick: () => {
+              api.app.openExternal(data.releaseUrl).catch((error) => toast(errorText(error), true));
+            }
+          },
+          icon('github', 'icon-sm'),
+          '打开 GitHub'
+        )
+      : null;
+    const primaryButton = h('button', {
+      type: 'button',
+      class: 'btn primary',
+      onclick: () => handlePrimaryAction()
+    });
+
+    async function handlePrimaryAction() {
+      if (updateState.status === 'downloading') return;
+
+      if (updateState.status === 'ready') {
+        primaryButton.disabled = true;
+        primaryButton.textContent = '正在启动安装程序…';
+        await installAppUpdate();
+        return;
+      }
+
+      await startAppUpdateDownload();
+    }
+
+    function sync() {
+      const status = updateState.status;
+      const latest = updateState.version || updateState.info.latestVersion || '';
+      title.textContent = status === 'ready' ? '更新已就绪' : '发现新版本';
+      hint.classList.toggle('is-error', status === 'error');
+      progress.classList.toggle('is-hidden', status !== 'downloading');
+
+      if (status === 'downloading') {
+        const percent = Math.max(0, Math.min(100, updateState.percent));
+        progressFill.style.width = `${percent}%`;
+        progressPercent.textContent = `${Math.floor(percent)}%`;
+        const speed =
+          updateState.bytesPerSecond > 0
+            ? `${formatBytes(updateState.bytesPerSecond)}/s`
+            : '';
+        progressDetail.textContent = updateState.total
+          ? `${formatBytes(updateState.transferred)} / ${formatBytes(updateState.total)}${
+              speed ? ` · ${speed}` : ''
+            }`
+          : '正在准备下载…';
+        hint.textContent = `正在下载 v${latest} 安装包，点击空白处可关闭窗口，下载会在后台继续。`;
+        primaryButton.textContent = '下载中…';
+        primaryButton.disabled = true;
+        laterButton.classList.add('is-hidden');
+        return;
+      }
+
+      laterButton.classList.remove('is-hidden');
+
+      if (status === 'ready') {
+        hint.textContent = `v${latest} 已下载完成。点击「立即安装并重启」后应用会自动退出、覆盖安装并重新打开。`;
+        primaryButton.textContent = '立即安装并重启';
+        primaryButton.disabled = false;
+        return;
+      }
+
+      if (status === 'error') {
+        hint.textContent = updateState.message || '下载更新失败，请稍后重试。';
+        primaryButton.textContent = '重试';
+        primaryButton.disabled = false;
+        return;
+      }
+
+      hint.textContent = setupAsset
+        ? `安装包：${setupAsset.name}，下载完成后可直接在软件内安装。`
+        : '将在软件内下载最新安装包，下载完成后可直接安装并重启。';
+      primaryButton.textContent = '下载更新';
+      primaryButton.disabled = false;
+      laterButton.textContent = '稍后';
+    }
+
+    const overlay = h(
+      'div',
+      {
+        class: 'modal-overlay',
+        onmousedown: (event) => {
+          if (event.target === overlay) close();
+        }
+      },
+      h(
+        'div',
+        { class: 'modal app-update-modal' },
+        title,
+        h(
+          'div',
+          { class: 'app-update-versions' },
+          h('span', { text: `当前 v${data.currentVersion}` }),
+          icon('chevronRight', 'icon-sm'),
+          h('span', {
+            class: 'app-update-latest',
+            text: `最新 v${data.latestVersion}`
+          })
+        ),
+        dateText ? h('p', { class: 'app-update-date', text: `发布于 ${dateText}` }) : null,
+        notes
+          ? h('div', { class: 'app-update-notes' }, buildMarkdown(notes.slice(0, 12000)))
+          : null,
+        hint,
+        progress,
+        h(
+          'div',
+          { class: 'modal-actions' },
+          releaseButton ? h('div', { class: 'modal-actions-tools' }, releaseButton) : null,
+          laterButton,
+          primaryButton
+        )
+      )
+    );
+
+    updateState.modal = { sync };
+
+    function close() {
+      if (closed) return;
+      closed = true;
+      if (updateState.modal) updateState.modal = null;
+      document.removeEventListener('keydown', onKeyDown);
+      overlay.remove();
+    }
+
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') close();
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    els.modalRoot.append(overlay);
+    sync();
+  }
+
+  // ---------- 标题栏「下载」里的应用更新任务 ----------
+
+  function appUpdateVisible() {
+    return (
+      updateState.status === 'downloading' ||
+      updateState.status === 'ready' ||
+      updateState.status === 'error'
+    );
+  }
+
+  function appUpdatePercent() {
+    return updateState.status === 'ready' ? 100 : Math.round(updateState.percent || 0);
+  }
+
+  function appUpdateStatusText() {
+    if (updateState.status === 'downloading') {
+      const speed =
+        updateState.bytesPerSecond > 0 ? `${formatBytes(updateState.bytesPerSecond)}/s` : '';
+      if (updateState.total > 0) {
+        return `正在下载 ${formatBytes(updateState.transferred)} / ${formatBytes(
+          updateState.total
+        )}${speed ? ` · ${speed}` : ''}`;
+      }
+      return '正在准备下载…';
+    }
+    if (updateState.status === 'ready') return '下载完成，可以安装并重启';
+    if (updateState.status === 'error') return '下载失败，可重试';
+    return '';
+  }
+
+  function appUpdateCardKey() {
+    return `${updateState.status}:${updateState.message ? updateState.message : ''}`;
+  }
+
+  function buildAppUpdateCard() {
+    const percent = appUpdatePercent();
+    const fill = h('div', { class: 'progress-fill' });
+    fill.style.width = `${percent}%`;
+    const version =
+      updateState.version || (updateState.info && updateState.info.latestVersion) || '';
+
+    let actions = null;
+    if (updateState.status === 'ready') {
+      actions = h(
+        'div',
+        { class: 'download-actions' },
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn small primary',
+            onclick: () => installAppUpdate()
+          },
+          '安装并重启'
+        )
+      );
+    } else if (updateState.status === 'error') {
+      actions = h(
+        'div',
+        { class: 'download-actions' },
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn small primary',
+            onclick: () => startAppUpdateDownload()
+          },
+          '重试'
+        )
+      );
+    }
+
+    return h(
+      'div',
+      {
+        class: `download-card download-app-update download-${updateState.status}`,
+        dataset: { taskId: 'app-update', structure: appUpdateCardKey() }
+      },
+      h(
+        'div',
+        { class: 'download-card-head' },
+        h(
+          'div',
+          { class: 'download-card-title' },
+          h('strong', { text: 'CtrModManager 应用更新' }),
+          version ? h('span', { class: 'download-version', text: `v${version}` }) : null
+        ),
+        h('span', { class: 'download-percent', text: `${percent}%`, title: '总进度' })
+      ),
+      h('div', { class: 'download-status-line', text: appUpdateStatusText() }),
+      h('div', { class: 'progress-track', title: '总进度' }, fill),
+      updateState.status === 'error'
+        ? h('div', { class: 'download-error', text: updateState.message })
+        : null,
+      actions
+    );
+  }
+
+  function updateAppUpdateCard(card) {
+    const percent = appUpdatePercent();
+    const fill = card.querySelector('.progress-track > .progress-fill');
+    if (fill) fill.style.width = `${percent}%`;
+    const percentText = card.querySelector('.download-percent');
+    if (percentText) percentText.textContent = `${percent}%`;
+    const statusLine = card.querySelector('.download-status-line');
+    if (statusLine) statusLine.textContent = appUpdateStatusText();
+  }
+
+  function buildAppUpdateGroup() {
+    const label =
+      updateState.status === 'ready'
+        ? '可安装'
+        : updateState.status === 'error'
+          ? '下载失败'
+          : '下载中';
+    return h(
+      'div',
+      { class: 'overview-game download-app-update-group' },
+      h(
+        'div',
+        { class: 'overview-game-head' },
+        h('strong', { text: '应用更新' }),
+        h('span', { class: 'overview-game-state', text: label })
+      ),
+      buildAppUpdateCard()
     );
   }
 
@@ -1873,10 +3556,7 @@
               syncSummary();
               render();
 
-              if (activeCount === 0) {
-                closeUpdateModal();
-                toast('已忽略全部可用更新');
-              }
+              if (activeCount === 0) closeUpdateModal();
             }
           },
           '忽略'
@@ -1991,7 +3671,6 @@
         openDownloadsOverview();
       }
 
-      if (started > 0) toast(`已将 ${started} 个模组加入更新队列`);
       if (failed > 0) toast(`${failed} 个模组更新启动失败`, true);
     }
 
@@ -2122,7 +3801,6 @@
       const ok = await ignoreModUpdate(mod.key);
       if (!ok) return;
       closeModUpdateConfirm();
-      toast(`已忽略 ${mod.name || mod.key} 的更新`);
       render();
     }
 
@@ -2141,15 +3819,34 @@
   function buildGameSettingsPanel(game, profile, gamePath) {
     const launchArgs = String((state.settings.launchArgs || {})[game.identifier] || '');
     const modLaunchArgs = String((state.settings.modLaunchArgs || {})[game.identifier] || '');
+    const launchParts = [];
+    if (launchArgs) launchParts.push(launchArgs);
+    if (modLaunchArgs) launchParts.push('Mod 启动命令已自定义');
+    const launchOptionsText = launchParts.join('；');
     const ignoredCount = ignoredUpdatesFor(game.identifier, profile.id).length;
 
     return h(
       'section',
-      { class: 'panel content-panel settings-panel' },
-      h('div', { class: 'content-head' }, h('h2', { text: '设置' })),
+      { class: 'panel content-panel page-panel settings-panel' },
       h(
         'div',
-        { class: 'settings-list' },
+        { class: 'content-head' },
+        h('h2', { text: '设置' }),
+        h('span', {
+          class: 'page-context',
+          text: `${gameDisplayName(game)} · ${profile.name}`
+        })
+      ),
+      h(
+        'div',
+        { class: 'page-body' },
+        h(
+          'div',
+          { class: 'settings-groups' },
+          h(
+            'section',
+            { class: 'settings-group' },
+            h('div', { class: 'settings-group-title', text: '游戏' }),
         h(
           'div',
           { class: 'settings-row' },
@@ -2205,36 +3902,13 @@
           h(
             'div',
             { class: 'settings-info' },
-            h('div', { class: 'settings-label', text: '启动参数' }),
+            h('div', { class: 'settings-label', text: '启动选项' }),
             h('div', {
-              class: `settings-value${launchArgs ? '' : ' is-empty'}`,
-              text: launchArgs || '未设置',
-              title: launchArgs
-            })
-          ),
-          h(
-            'div',
-            { class: 'settings-actions' },
-            h(
-              'button',
-              { type: 'button', class: 'btn small', onclick: () => promptLaunchArgs(game) },
-              launchArgs ? '修改启动参数' : '设置启动参数'
-            )
-          )
-        ),
-        h(
-          'div',
-          { class: 'settings-row' },
-          h(
-            'div',
-            { class: 'settings-info' },
-            h('div', { class: 'settings-label', text: 'Mod 启动参数命令' }),
-            h('div', {
-              class: `settings-value${modLaunchArgs ? '' : ' is-empty'}`,
+              class: `settings-value${launchOptionsText ? '' : ' is-empty'}`,
               text:
-                modLaunchArgs ||
-                (profile.loader === 'melonloader' ? '无（MelonLoader）' : '默认（内置）'),
-              title: modLaunchArgs
+                launchOptionsText ||
+                (profile.loader === 'melonloader' ? '默认（MelonLoader）' : '默认（内置）'),
+              title: launchOptionsText
             })
           ),
           h(
@@ -2242,11 +3916,21 @@
             { class: 'settings-actions' },
             h(
               'button',
-              { type: 'button', class: 'btn small', onclick: () => promptModLaunchArgs(game) },
-              modLaunchArgs ? '修改' : '设置'
+              { type: 'button', class: 'btn small', onclick: () => promptLaunchOptions(game) },
+              '设置'
             )
           )
         ),
+        // Steam 启动参数范围为「按配置独立」时，每个配置有自己的开关
+        state.settings.steamLaunchArgsScope === 'profile'
+          ? buildProfileSteamArgsRow(game, profile)
+          : null,
+        buildConsoleLogRow(game, profile)
+      ),
+      h(
+        'section',
+        { class: 'settings-group' },
+        h('div', { class: 'settings-group-title', text: 'Mod 与配置' }),
         h(
           'div',
           { class: 'settings-row' },
@@ -2282,7 +3966,7 @@
             h('div', { class: 'settings-label', text: '配置' }),
             h('div', {
               class: 'settings-value',
-              text: '导出当前配置为 .r2z，或从本地压缩包导入 Mod'
+              text: '导出配置、生成分享码，或从本地压缩包导入 Mod'
             })
           ),
           h(
@@ -2296,7 +3980,13 @@
             ),
             h(
               'button',
-              { type: 'button', class: 'btn small', onclick: importLocalMod },
+              { type: 'button', class: 'btn small', onclick: () => openProfileCodeModal() },
+              icon('copy', 'icon-sm'),
+              '导出分享码'
+            ),
+            h(
+              'button',
+              { type: 'button', class: 'btn small primary', onclick: importLocalMod },
               icon('plus', 'icon-sm'),
               '导入本地 Mod'
             )
@@ -2320,300 +4010,189 @@
             { class: 'settings-actions' },
             h(
               'button',
-              { type: 'button', class: 'btn small', onclick: () => revealProfile(profile) },
-              icon('folder', 'icon-sm'),
-              '打开'
+              {
+                type: 'button',
+                class: 'btn small icon-only',
+                title: '打开配置目录',
+                'aria-label': '打开配置目录',
+                onclick: () => revealProfile(profile)
+              },
+              icon('folder', 'icon-sm')
             ),
             h(
               'button',
-              { type: 'button', class: 'btn small', onclick: () => copyProfilePath(profile) },
-              icon('copy', 'icon-sm'),
-              '复制'
-            )
-          )
-        ),
-        h(
-          'div',
-          { class: 'settings-row' },
-          h(
-            'div',
-            { class: 'settings-info' },
-            h('div', { class: 'settings-label', text: '未跟踪文件' }),
-            h('div', {
-              class: 'settings-value',
-              text: '扫描不属于任何已安装 Mod 的残留文件，可确认后清理'
-            })
-          ),
-          h(
-            'div',
-            { class: 'settings-actions' },
-            h(
-              'button',
-              { type: 'button', class: 'btn small', onclick: () => openUntrackedPanel(profile) },
-              icon('trash', 'icon-sm'),
-              '扫描清理'
-            )
-          )
-        ),
-        h(
-          'div',
-          { class: 'settings-row' },
-          h(
-            'div',
-            { class: 'settings-info' },
-            h('div', { class: 'settings-label', text: '文件冲突' }),
-            h('div', {
-              class: 'settings-value',
-              text: '多个 Mod 声明同一路径时，可选择以谁为准'
-            })
-          ),
-          h(
-            'div',
-            { class: 'settings-actions' },
-            h(
-              'button',
-              { type: 'button', class: 'btn small', onclick: () => openConflictPanel(profile) },
-              icon('alert', 'icon-sm'),
-              '查看冲突'
+              {
+                type: 'button',
+                class: 'btn small icon-only',
+                title: '复制配置目录路径',
+                'aria-label': '复制配置目录路径',
+                onclick: () => copyProfilePath(profile)
+              },
+              icon('copy', 'icon-sm')
             )
           )
         )
+        )
       )
-    );
+    )
+  );
   }
 
-  // 通用面板：标题 + 说明 + 内容 + 底部按钮
-  function openPanelModal(title, subtitle, body, actions) {
-    const overlay = h(
+  // 按配置独立的 Steam 启动参数开关：键为 `${game}::${profileId}`，只保存开启项
+  function buildProfileSteamArgsRow(game, profile) {
+    const key = `${game.identifier}::${profile.id}`;
+    const input = h('input', { type: 'checkbox', 'aria-label': '启动时包括 Steam 启动参数' });
+    input.checked = Boolean((state.settings.profileSteamLaunchArgs || {})[key]);
+
+    input.addEventListener('change', async () => {
+      const next = input.checked;
+      input.disabled = true;
+      try {
+        state.settings = await api.settings.update({
+          profileSteamLaunchArgs: { [key]: next ? true : null }
+        });
+      } catch (error) {
+        input.checked = !next;
+        toast(errorText(error), true);
+      } finally {
+        input.disabled = false;
+      }
+    });
+
+    return h(
       'div',
-      {
-        class: 'modal-overlay',
-        onmousedown: (event) => {
-          if (event.target === overlay) close();
-        }
-      },
+      { class: 'settings-row' },
       h(
         'div',
-        { class: 'modal update-modal' },
-        h('h2', { text: title }),
-        subtitle ? h('p', { class: 'update-hint', text: subtitle }) : null,
-        body,
-        h('div', { class: 'modal-actions' }, actions)
-      )
-    );
-
-    const onKeyDown = (event) => {
-      if (event.key === 'Escape') close();
-    };
-
-    function close() {
-      document.removeEventListener('keydown', onKeyDown);
-      overlay.remove();
-    }
-
-    document.addEventListener('keydown', onKeyDown);
-    els.modalRoot.append(overlay);
-    return { overlay, close };
-  }
-
-  async function openUntrackedPanel(profile) {
-    const game = state.gameSlug;
-    if (!game) return;
-
-    let data = null;
-    try {
-      data = await api.profiles.scanUntracked(game, profile.id);
-    } catch (error) {
-      toast(errorText(error), true);
-      return;
-    }
-
-    const rows = [];
-    const list = h('div', { class: 'update-list' });
-
-    for (const group of (data && data.groups) || []) {
-      const box = h('input', { type: 'checkbox', 'aria-label': `清理 ${group.key}` });
-      box.checked = group.suggested;
-      box.addEventListener('change', () => syncSummary());
-      rows.push({ group, box });
-
-      list.append(
+        { class: 'settings-info' },
+        h('div', { class: 'settings-label', text: '启动时包括 Steam 启动参数' }),
+        h('div', {
+          class: 'settings-value',
+          text: '以 Steam 启动时一并附加 Steam 客户端中为该游戏设置的启动选项'
+        })
+      ),
+      h(
+        'div',
+        { class: 'settings-actions' },
         h(
           'label',
-          { class: 'update-row' },
-          box,
-          h(
-            'div',
-            { class: 'update-info' },
-            h('span', { class: 'update-name', text: group.key }),
-            h('span', {
-              class: 'update-versions',
-              text: `${group.files.length} 个文件 · ${formatBytes(group.size)}${
-                group.kind === 'config' ? ' · 用户配置，确认后再勾选' : ''
-              }`
-            })
-          )
+          { class: 'switch', title: '启动时包括 Steam 启动参数' },
+          input,
+          h('span', { class: 'switch-track' })
         )
-      );
-    }
+      )
+    );
+  }
 
-    if (rows.length === 0) {
-      list.append(h('div', { class: 'content-empty' }, h('p', { text: '没有未跟踪文件' })));
-    }
+  // 控制台日志开关：自动识别配置的加载器，读写对应的 .cfg
+  function buildConsoleLogRow(game, profile) {
+    const desc = h('div', { class: 'settings-value', text: '正在读取加载器配置…' });
+    const input = h('input', { type: 'checkbox', 'aria-label': '显示控制台日志' });
+    input.disabled = true;
+    // is-settling：异步回填初始状态期间关闭过渡动画，避免页面打开瞬间开关从关滑到开
+    const toggle = h('label', {
+      class: 'switch is-settling',
+      title: '以 Mod 启动时显示加载器控制台窗口'
+    }, input, h('span', { class: 'switch-track' }));
 
-    const summary = h('span', { class: 'update-summary' });
-    function syncSummary() {
-      const total = rows
-        .filter((row) => row.box.checked)
-        .reduce((sum, row) => sum + row.group.files.length, 0);
-      summary.textContent = `已选择 ${total} / ${(data && data.total) || 0} 个文件`;
-    }
-
-    let closePanel = () => {};
-
-    async function run() {
-      const paths = [];
-      for (const row of rows) {
-        if (!row.box.checked) continue;
-        for (const file of row.group.files) paths.push(file.path);
-      }
-      if (paths.length === 0) {
-        toast('请先选择要清理的文件', true);
+    const applyState = (info) => {
+      if (!info || !info.supported) {
+        input.checked = false;
+        input.disabled = true;
+        desc.textContent = '未检测到 BepInEx / MelonLoader，安装加载器后可设置';
+        desc.classList.add('is-empty');
+        desc.removeAttribute('title');
         return;
       }
 
-      cleanButton.disabled = true;
-      cleanButton.textContent = '清理中…';
+      input.checked = Boolean(info.enabled);
+      input.disabled = false;
+      desc.classList.toggle('is-empty', !info.fileExists);
+      desc.textContent = `${info.loaderName} · ${
+        info.fileExists ? info.relativePath : `${info.relativePath}（首次启动后生成）`
+      }`;
+      desc.title = info.path || '';
+      // 等浏览器以无过渡样式提交回填的状态后，再恢复开关的过渡动画
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => toggle.classList.remove('is-settling'));
+      });
+    };
 
+    input.addEventListener('change', async () => {
+      const next = input.checked;
+      input.disabled = true;
       try {
-        const result = await api.profiles.cleanUntracked(game, profile.id, paths);
-        closePanel();
-        toast(
-          `已清理 ${result.removed} 个文件${result.skipped ? `，跳过 ${result.skipped} 个` : ''}`
-        );
-        render();
+        const info = await api.game.setConsoleEnabled(game.identifier, profile.id, next);
+        applyState(info);
       } catch (error) {
-        cleanButton.disabled = false;
-        cleanButton.textContent = '清理选中';
+        input.checked = !next;
+        input.disabled = false;
         toast(errorText(error), true);
       }
-    }
+    });
 
-    const cleanButton = h(
-      'button',
-      {
-        type: 'button',
-        class: 'btn primary',
-        disabled: rows.length === 0,
-        onclick: () => run()
-      },
-      '清理选中'
-    );
+    api.game
+      .consoleState(game.identifier, profile.id)
+      .then(applyState)
+      .catch((error) => {
+        desc.textContent = '读取加载器配置失败';
+        desc.title = errorText(error);
+      });
 
-    syncSummary();
-
-    const panel = openPanelModal(
-      '清理未跟踪文件',
-      '这些文件不属于任何已安装 Mod（例如旧版本残留）。配置目录默认不勾选。',
-      h('div', {}, h('div', { class: 'update-head' }, summary), list),
-      [
-        h('button', { type: 'button', class: 'btn', onclick: () => panel.close() }, '取消'),
-        cleanButton
-      ]
-    );
-    closePanel = panel.close;
-  }
-
-  async function openConflictPanel(profile) {
-    const game = state.gameSlug;
-    if (!game) return;
-
-    let conflicts = [];
-    try {
-      conflicts = await api.profiles.conflicts(game, profile.id);
-    } catch (error) {
-      toast(errorText(error), true);
-      return;
-    }
-
-    const list = h('div', { class: 'update-list' });
-
-    if (!Array.isArray(conflicts) || conflicts.length === 0) {
-      list.append(h('div', { class: 'content-empty' }, h('p', { text: '没有发现文件冲突' })));
-    }
-
-    for (const conflict of conflicts || []) {
-      const actions = h(
+    return h(
+      'div',
+      { class: 'settings-row' },
+      h(
         'div',
-        { class: 'conflict-actions' },
-        conflict.packages.map((pkg) =>
-          h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn small',
-              title: pkg.hasBackup ? '使用该 Mod 的文件副本' : '需要重新安装该 Mod 才能切换',
-              onclick: async () => {
-                try {
-                  const result = await api.profiles.setConflictWinner(
-                    game,
-                    profile.id,
-                    conflict.path,
-                    pkg.name
-                  );
-                  if (result.applied) toast(`已切换为 ${pkg.name}`);
-                  else if (result.needsReinstall) {
-                    toast(`需要重新安装 ${pkg.name} 才能切换这个文件`, true);
-                  } else {
-                    toast('没有可恢复的文件副本', true);
-                  }
-                } catch (error) {
-                  toast(errorText(error), true);
-                }
-              }
-            },
-            pkg.name
-          )
-        )
-      );
-
-      list.append(
-        h(
-          'div',
-          { class: 'update-row' },
-          h(
-            'div',
-            { class: 'update-info' },
-            h('span', { class: 'update-name', text: conflict.path }),
-            h('span', {
-              class: 'update-versions',
-              text: conflict.packages
-                .map((pkg) => `${pkg.name}${pkg.hasBackup ? '（有副本）' : ''}`)
-                .join(' · ')
-            })
-          ),
-          actions
-        )
-      );
-    }
-
-    const panel = openPanelModal(
-      '文件冲突',
-      '多个 Mod 声明了同一路径。选择「以某为准」会用安装时留下的副本覆盖当前文件。',
-      list,
-      [h('button', { type: 'button', class: 'btn', onclick: () => panel.close() }, '关闭')]
+        { class: 'settings-info' },
+        h('div', { class: 'settings-label', text: '控制台日志' }),
+        desc
+      ),
+      h('div', { class: 'settings-actions' }, toggle)
     );
   }
 
-  function promptLaunchArgs(game) {
-    const current = String((state.settings.launchArgs || {})[game.identifier] || '');
-    const input = h('textarea', {
+  // 启动选项：游戏启动参数与 Mod 启动参数命令合并在同一弹窗编辑
+  async function promptLaunchOptions(game) {
+    const currentArgs = String((state.settings.launchArgs || {})[game.identifier] || '');
+    const currentModArgs = String((state.settings.modLaunchArgs || {})[game.identifier] || '');
+
+    let defaultTemplate = '';
+    let preloaderPath = '';
+
+    try {
+      const [template, preloader] = await Promise.all([
+        api.game.modLaunchArgsDefault(game.identifier, state.profileId).catch(() => ''),
+        state.profileId
+          ? api.game.preloaderPath(game.identifier, state.profileId).catch(() => null)
+          : Promise.resolve(null)
+      ]);
+      defaultTemplate = String(template || '');
+      preloaderPath = String(preloader || '');
+    } catch {
+      // 读取默认命令失败时仍可查看已保存的值
+    }
+
+    // 展示用命令：把 {preloader} 占位符替换为当前配置的真实预加载器路径
+    const resolvePreloader = (template) =>
+      preloaderPath ? template.replace(/\{preloader\}/gi, preloaderPath) : template;
+
+    const argsInput = h('textarea', {
       class: 'launch-args-input',
       rows: '3',
       placeholder: '例如 -windowed -screen-width 1920 -screen-height 1080',
       spellcheck: 'false'
     });
-    input.value = current;
+    argsInput.value = currentArgs;
+
+    // Mod 启动参数命令仅用于展示和复制，不在这里编辑
+    const modArgsInput = h('textarea', {
+      class: 'launch-args-input',
+      rows: '4',
+      spellcheck: 'false',
+      readonly: true
+    });
+    modArgsInput.value = resolvePreloader(currentModArgs || defaultTemplate);
 
     const overlay = h(
       'div',
@@ -2625,137 +4204,22 @@
       },
       h(
         'div',
-        { class: 'modal launch-args-modal' },
-        h('h2', { text: '启动参数' }),
+        { class: 'modal launch-args-modal launch-options-modal' },
+        h('h2', { text: '启动选项' }),
+        h('div', { class: 'field-label launch-options-label', text: '启动参数' }),
+        argsInput,
         h('p', {
           class: 'launch-args-hint',
           text: '每次启动该游戏（以 Mod 启动或启动原版）都会附加这些参数，多个参数用空格分隔。'
         }),
-        input,
-        h(
-          'div',
-          { class: 'modal-actions' },
-          h('button', { type: 'button', class: 'btn', onclick: () => close() }, '取消'),
-          h('button', { type: 'button', class: 'btn primary', onclick: () => save() }, '保存')
-        )
-      )
-    );
-
-    const onKeyDown = (event) => {
-      if (event.key === 'Escape') close();
-    };
-
-    function close() {
-      document.removeEventListener('keydown', onKeyDown);
-      overlay.remove();
-    }
-
-    async function save() {
-      const value = input.value.trim();
-      try {
-        const settings = await api.settings.update({
-          launchArgs: { [game.identifier]: value || null }
-        });
-        state.settings = settings;
-        close();
-        render();
-        toast(value ? '启动参数已保存' : '已清除启动参数');
-      } catch (error) {
-        toast(errorText(error), true);
-      }
-    }
-
-    els.modalRoot.append(overlay);
-    document.addEventListener('keydown', onKeyDown);
-    input.focus();
-  }
-
-  async function promptModLaunchArgs(game) {
-    let defaultTemplate = '';
-    let preloaderPath = '';
-    let loaderId = 'bepinex';
-
-    try {
-      const [template, preloader, loader] = await Promise.all([
-        api.game.modLaunchArgsDefault(game.identifier, state.profileId).catch(() => ''),
-        state.profileId
-          ? api.game.preloaderPath(game.identifier, state.profileId).catch(() => null)
-          : Promise.resolve(null),
-        state.profileId
-          ? api.game.detectLoader(game.identifier, state.profileId).catch(() => 'bepinex')
-          : Promise.resolve('bepinex')
-      ]);
-      defaultTemplate = String(template || '');
-      preloaderPath = String(preloader || '');
-      loaderId = String(loader || 'bepinex');
-    } catch {
-      // 读取默认命令失败时仍可查看/编辑已保存的值
-    }
-
-    const isMelonLoader = loaderId === 'melonloader';
-
-    const current = String((state.settings.modLaunchArgs || {})[game.identifier] || '');
-    const input = h('textarea', {
-      class: 'launch-args-input',
-      rows: '4',
-      spellcheck: 'false'
-    });
-    input.value = current || defaultTemplate;
-
-    const overlay = h(
-      'div',
-      {
-        class: 'modal-overlay',
-        onmousedown: (event) => {
-          if (event.target === overlay) close();
-        }
-      },
-      h(
-        'div',
-        { class: 'modal launch-args-modal' },
-        h('h2', { text: 'Mod 启动参数命令' }),
-        h('p', {
-          class: 'launch-args-hint',
-          text: isMelonLoader
-            ? 'MelonLoader 由 version.dll 注入，启动时不需要额外参数，这里留空即可；如需自定义可直接填写。'
-            : '以 Mod 方式启动时附加这些参数。{preloader} 是占位符，启动时会自动替换为当前配置的 BepInEx 预加载器 DLL 路径（如 …/BepInEx/core/BepInEx.Preloader.dll），不需要手动填写真实路径；保持默认即可正常加载 Mod。'
-        }),
-        input,
-        isMelonLoader
-          ? null
-          : h(
-              'div',
-              { class: 'launch-args-preloader' },
-              h('span', {
-                class: 'launch-args-preloader-label',
-                text: '当前配置的 BepInEx 预加载器'
-              }),
-              h('code', {
-                class: `launch-args-preloader-path${preloaderPath ? '' : ' is-empty'}`,
-                text: preloaderPath || '未找到（该配置可能还没安装 BepInExPack）'
-              })
-            ),
+        h('div', { class: 'field-label launch-options-label', text: 'Mod 启动参数命令' }),
+        modArgsInput,
         h(
           'div',
           { class: 'modal-actions' },
           h(
             'div',
             { class: 'modal-actions-tools' },
-            isMelonLoader
-              ? null
-              : h(
-                  'button',
-                  {
-                    type: 'button',
-                    class: 'btn small',
-                    onclick: () => {
-                      if (!defaultTemplate) return;
-                      input.value = defaultTemplate;
-                      input.focus();
-                    }
-                  },
-                  '重置'
-                ),
             h(
               'button',
               {
@@ -2763,7 +4227,7 @@
                 class: 'btn small',
                 onclick: async () => {
                   try {
-                    await api.app.copyText(input.value);
+                    await api.app.copyText(modArgsInput.value);
                     toast('已复制到剪贴板');
                   } catch (error) {
                     toast(errorText(error), true);
@@ -2790,17 +4254,15 @@
     }
 
     async function save() {
-      const value = input.value.trim();
-      const isDefault = !value || value === defaultTemplate.trim();
+      const argsValue = argsInput.value.trim();
 
       try {
         const settings = await api.settings.update({
-          modLaunchArgs: { [game.identifier]: isDefault ? null : value }
+          launchArgs: { [game.identifier]: argsValue || null }
         });
         state.settings = settings;
         close();
         render();
-        toast(isDefault ? '已恢复默认 Mod 启动参数' : 'Mod 启动参数已保存');
       } catch (error) {
         toast(errorText(error), true);
       }
@@ -2808,7 +4270,7 @@
 
     els.modalRoot.append(overlay);
     document.addEventListener('keydown', onKeyDown);
-    input.focus();
+    argsInput.focus();
   }
 
   function openIgnoredUpdates(profile) {
@@ -2888,7 +4350,6 @@
       selected.clear();
       rebuild();
       render();
-      toast(`已恢复 ${removed} 个 Mod 的更新检查`);
     }
 
     const rebuild = () => {
@@ -3024,13 +4485,398 @@
 
   async function exportProfile() {
     if (!state.gameSlug || !state.profileId) return;
+    return exportProfileFor(state.gameSlug, state.profileId);
+  }
 
+  async function exportProfileFor(game, profileId) {
     try {
-      const result = await api.profiles.exportProfile(state.gameSlug, state.profileId);
+      const result = await api.profiles.exportProfile(game, profileId);
       if (result && result.path) toast('配置已导出');
     } catch (error) {
       toast(errorText(error), true);
     }
+  }
+
+  function isActiveUpload(task) {
+    return Boolean(task && (task.status === 'preparing' || task.status === 'uploading'));
+  }
+
+  // 主进程推送的上传进度：同步到标题栏提示和当前打开的分享码弹窗
+  function handleUploadUpdate(task) {
+    if (!task || !task.id) return;
+
+    state.upload = task.status === 'cancelled' ? null : task;
+    renderUploadIndicator();
+
+    if (activeProfileCodeModal && activeProfileCodeModal.id === task.id) {
+      activeProfileCodeModal.update(task);
+    }
+
+    if (
+      task.status === 'done' &&
+      (!activeProfileCodeModal || activeProfileCodeModal.id !== task.id)
+    ) {
+      toast('分享码已生成，点击标题栏上传图标查看');
+    }
+  }
+
+  function renderUploadIndicator() {
+    const task = state.upload;
+    if (!task || task.status === 'cancelled') {
+      els.uploadButton.classList.add('is-hidden');
+      return;
+    }
+
+    const target = [task.gameName, task.profileName].filter(Boolean).join(' · ');
+    const percent = Math.round((task.progress || 0) * 100);
+    let label = task.status === 'preparing' ? '打包' : `${percent}%`;
+    let title = task.status === 'preparing' ? '正在打包配置' : `正在上传配置（${percent}%）`;
+
+    if (task.status === 'done') {
+      label = '分享码';
+      title = target ? `分享码已生成：${target}` : '分享码已生成，点击查看';
+    } else if (task.status === 'error') {
+      label = '失败';
+      title = target ? `上传失败：${target}` : '配置上传失败，点击查看';
+    } else if (target) {
+      title =
+        task.status === 'preparing'
+          ? `正在打包：${target}`
+          : `正在上传：${target}（${percent}%）`;
+    }
+
+    els.uploadButton.classList.remove('is-hidden', 'is-done', 'is-error');
+    if (task.status === 'done') els.uploadButton.classList.add('is-done');
+    if (task.status === 'error') els.uploadButton.classList.add('is-error');
+    els.uploadLabel.textContent = label;
+    els.uploadButton.title = title;
+    els.uploadButton.setAttribute('aria-label', title);
+  }
+
+  // 导出分享码：后台上传，弹窗只负责展示进度 / 结果。
+  // 关闭弹窗不会中断上传，标题栏会保留独立的上传提示。
+  function openProfileCodeModal(taskOverride) {
+    const game = taskOverride ? taskOverride.game : state.gameSlug;
+    const profileId = taskOverride ? taskOverride.profileId : state.profileId;
+    if (!game || !profileId) return;
+
+    if (
+      !taskOverride &&
+      isActiveUpload(state.upload) &&
+      (state.upload.game !== game || state.upload.profileId !== profileId)
+    ) {
+      toast('已有配置正在上传，请点击标题栏的上传图标查看');
+      return;
+    }
+
+    let task = taskOverride || null;
+    if (
+      !task &&
+      isActiveUpload(state.upload) &&
+      state.upload.game === game &&
+      state.upload.profileId === profileId
+    ) {
+      task = state.upload;
+    }
+
+    let closed = false;
+    let viewKey = '';
+    let blockOutsideClose = false;
+    let progressFill = null;
+    let progressText = null;
+    let busyHint = null;
+
+    const targetGame = findGame(game);
+    const targetProfile = profileById(profileId);
+    const fallbackTarget = [
+      targetGame ? gameDisplayName(targetGame) : game,
+      targetProfile ? targetProfile.name : ''
+    ]
+      .filter(Boolean)
+      .join(' · ');
+
+    function targetLabel(current) {
+      if (current && (current.gameName || current.profileName)) {
+        return [current.gameName || current.game, current.profileName || '']
+          .filter(Boolean)
+          .join(' · ');
+      }
+      return fallbackTarget;
+    }
+
+    function targetLine(current, options) {
+      const label = targetLabel(current);
+      if (!label) return null;
+      const showOpen = !options || options.open !== false;
+      return h(
+        'div',
+        { class: 'upload-target' },
+        h('span', { class: 'upload-target-name', text: label, title: label }),
+        showOpen
+          ? h('button', { type: 'button', class: 'ghost-inline', onclick: openTarget }, '打开配置')
+          : null
+      );
+    }
+
+    async function openTarget() {
+      const nextGame = (task && task.game) || game;
+      const nextProfileId = (task && task.profileId) || profileId;
+      close();
+      try {
+        await openGame(nextGame);
+        if (state.gameSlug !== nextGame) return;
+        if (!profileById(nextProfileId)) {
+          toast('该配置已不存在', true);
+          return;
+        }
+        enterProfile(nextProfileId);
+        setSection('settings');
+      } catch (error) {
+        toast(`打开配置失败：${errorText(error)}`, true);
+      }
+    }
+
+    const body = h('div', { class: 'modal import-source-modal' });
+    const overlay = h(
+      'div',
+      {
+        class: 'modal-overlay',
+        onmousedown: (event) => {
+          if (event.target !== overlay || blockOutsideClose) return;
+          close();
+        }
+      },
+      body
+    );
+
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') close();
+    };
+
+    function close() {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener('keydown', onKeyDown);
+      overlay.remove();
+      activeProfileCodeModal = null;
+
+      // 上传中关闭只隐藏弹窗；已经出结果时关闭视为用户处理完毕，收掉标题栏提示
+      if (
+        task &&
+        task.id &&
+        state.upload &&
+        task.id === state.upload.id &&
+        (task.status === 'done' || task.status === 'error')
+      ) {
+        state.upload = null;
+        renderUploadIndicator();
+      }
+    }
+
+    async function startUpload() {
+      try {
+        const started = await api.profiles.startProfileCodeUpload(game, profileId);
+        state.upload = started;
+        renderUploadIndicator();
+        if (closed) return;
+
+        task = started;
+        if (activeProfileCodeModal) activeProfileCodeModal.id = started.id;
+        render();
+      } catch (error) {
+        if (closed) return;
+        task = {
+          id: '',
+          game,
+          profileId,
+          status: 'error',
+          progress: 0,
+          code: '',
+          error: errorText(error)
+        };
+        render();
+      }
+    }
+
+    async function cancelUpload() {
+      const id = task && task.id;
+      if (id) {
+        try {
+          await api.profiles.cancelProfileCodeUpload(id);
+        } catch {
+          // 取消失败也按取消处理，避免弹窗卡在上传中
+        }
+      }
+      state.upload = null;
+      task = null;
+      renderUploadIndicator();
+      close();
+    }
+
+    async function copyCode(code) {
+      try {
+        await api.app.copyText(code);
+        toast('分享码已复制');
+      } catch {
+        toast('复制失败，请手动选择复制', true);
+      }
+    }
+
+    function render() {
+      const key = !task
+        ? 'intro'
+        : task.status === 'preparing' || task.status === 'uploading'
+          ? 'busy'
+          : task.status;
+
+      if (key === viewKey) {
+        if (key === 'busy') updateBusy(task);
+        return;
+      }
+      viewKey = key;
+      // 分享码已经生成时禁止点空白关闭，避免误触后丢掉刚生成的码
+      blockOutsideClose = key === 'done';
+      body.textContent = '';
+
+      if (key === 'intro') {
+        body.append(
+          h('h2', { text: '导出分享码' }),
+          targetLine(null, { open: false }),
+          h('p', {
+            class: 'import-source-hint',
+            text: '会把当前配置的 Mod 清单和配置文件上传到 Thunderstore，并生成一段可分享的短码。'
+          }),
+          h('p', {
+            class: 'import-source-hint',
+            text: '配置文件可能包含服务器地址、密钥等隐私内容，分享前请确认。'
+          }),
+          h(
+            'div',
+            { class: 'modal-actions' },
+            h('button', { type: 'button', class: 'btn primary', onclick: startUpload }, '生成分享码'),
+            h('button', { type: 'button', class: 'btn', onclick: close }, '取消')
+          )
+        );
+        return;
+      }
+
+      if (key === 'busy') {
+        progressFill = h('span', { class: 'upload-progress-fill' });
+        progressText = h('span', { class: 'upload-progress-value' });
+        busyHint = h('p', { class: 'import-source-hint' });
+        body.append(
+          h('h2', { text: '正在生成分享码' }),
+          targetLine(task),
+          busyHint,
+          h('div', { class: 'upload-progress' }, progressFill),
+          h('div', { class: 'upload-progress-meta' }, progressText),
+          h('p', {
+            class: 'import-source-hint',
+            text: '可以关闭窗口，上传会在后台继续；完成后点击标题栏的上传图标查看。'
+          }),
+          h(
+            'div',
+            { class: 'modal-actions' },
+            h('button', { type: 'button', class: 'btn primary', onclick: close }, '后台运行'),
+            h('button', { type: 'button', class: 'btn', onclick: cancelUpload }, '取消上传')
+          )
+        );
+        updateBusy(task);
+        return;
+      }
+
+      if (key === 'done') {
+        const code = task.code;
+        body.append(
+          h('h2', { text: '分享码已生成' }),
+          targetLine(task),
+          h('p', {
+            class: 'import-source-desc',
+            text: '把下面的代码发给朋友，对方在「导入配置」里粘贴即可还原 Mod 清单和配置文件。'
+          }),
+          h(
+            'div',
+            { class: 'field' },
+            h('label', { text: '分享码' }),
+            h('input', {
+              type: 'text',
+              readonly: true,
+              value: code,
+              onfocus: (event) => event.target.select()
+            })
+          ),
+          h('p', {
+            class: 'import-source-hint',
+            text: '分享码由 Thunderstore 托管，可能会过期；失效后重新生成即可。'
+          }),
+          h(
+            'div',
+            { class: 'modal-actions' },
+            h(
+              'button',
+              { type: 'button', class: 'btn', onclick: () => copyCode(code) },
+              icon('copy', 'icon-sm'),
+              '复制'
+            ),
+            h('button', { type: 'button', class: 'btn primary', onclick: close }, '完成')
+          )
+        );
+        // 与 r2modman 一致：生成后直接放进剪贴板
+        copyCode(code);
+        return;
+      }
+
+      if (key === 'error') {
+        body.append(
+          h('h2', { text: '生成分享码失败' }),
+          targetLine(task),
+          h('p', { class: 'import-source-hint is-error', text: task.error || '上传配置失败' }),
+          h(
+            'div',
+            { class: 'modal-actions' },
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn',
+                onclick: () => {
+                  close();
+                  exportProfileFor(game, profileId);
+                }
+              },
+              '改为导出 .r2z'
+            ),
+            h('button', { type: 'button', class: 'btn primary', onclick: startUpload }, '重试'),
+            h('button', { type: 'button', class: 'btn', onclick: close }, '关闭')
+          )
+        );
+        return;
+      }
+
+      close();
+    }
+
+    function updateBusy(current) {
+      const percent = Math.round((current.progress || 0) * 100);
+      if (progressFill) progressFill.style.width = `${percent}%`;
+      if (progressText) progressText.textContent = `${percent}%`;
+      if (busyHint) {
+        busyHint.textContent =
+          current.status === 'preparing' ? '正在打包配置…' : '正在上传到 Thunderstore…';
+      }
+    }
+
+    activeProfileCodeModal = {
+      id: task ? task.id : null,
+      update: (next) => {
+        if (next) task = next;
+        render();
+      }
+    };
+
+    els.modalRoot.append(overlay);
+    document.addEventListener('keydown', onKeyDown);
+    render();
   }
 
   async function importLocalMod() {
@@ -3187,15 +5033,19 @@
       )
     );
 
-    const panel = h('section', { class: 'panel content-panel config-panel' }, head);
+    const panel = h('section', { class: 'panel content-panel page-panel config-panel' }, head);
 
     if (configs.loading && !configs.loaded) {
       panel.append(
         h(
           'div',
-          { class: 'browser-state' },
-          h('span', { class: 'loading-ring' }),
-          h('p', { text: '正在读取配置文件…' })
+          { class: 'page-body' },
+          h(
+            'div',
+            { class: 'browser-state' },
+            h('span', { class: 'loading-ring' }),
+            h('p', { text: '正在读取配置文件…' })
+          )
         )
       );
       return panel;
@@ -3205,20 +5055,24 @@
       panel.append(
         h(
           'div',
-          { class: 'browser-state' },
-          h('p', { text: '配置文件读取失败' }),
-          h('span', { text: configs.error }),
+          { class: 'page-body' },
           h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn small',
-              onclick: () => {
-                prepareConfigs(true);
-                render();
-              }
-            },
-            '重试'
+            'div',
+            { class: 'browser-state' },
+            h('p', { text: '配置文件读取失败' }),
+            h('span', { text: configs.error }),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn small',
+                onclick: () => {
+                  prepareConfigs(true);
+                  render();
+                }
+              },
+              '重试'
+            )
           )
         )
       );
@@ -3229,9 +5083,13 @@
       panel.append(
         h(
           'div',
-          { class: 'content-empty' },
-          h('p', { text: '还没有 .cfg 配置文件' }),
-          h('span', { text: '安装带配置文件的 Mod 后会显示在这里。' })
+          { class: 'page-body' },
+          h(
+            'div',
+            { class: 'content-empty' },
+            h('p', { text: '还没有 .cfg 配置文件' }),
+            h('span', { text: '安装带配置文件的 Mod 后会显示在这里。' })
+          )
         )
       );
       return panel;
@@ -3257,12 +5115,14 @@
       }
     });
 
+    const body = h('div', { class: 'page-body' });
     panel.append(
       h(
         'div',
-        { class: 'browser-search-row' },
+        { class: 'page-toolbar' },
         h('div', { class: 'browser-search' }, icon('search', 'icon-sm'), searchInput)
-      )
+      ),
+      body
     );
 
     const list = h('div', { class: 'config-list' });
@@ -3298,18 +5158,30 @@
               'button',
               {
                 type: 'button',
-                class: 'btn small',
+                class: 'btn small icon-only',
+                title: '用默认程序打开',
+                'aria-label': '用默认程序打开',
                 onclick: () => openConfigExternal(file)
               },
-              icon('folder', 'icon-sm'),
-              '打开'
+              icon('external', 'icon-sm')
+            ),
+            h(
+              'button',
+              {
+                type: 'button',
+                class: 'btn small icon-only',
+                title: '在文件夹中显示',
+                'aria-label': '在文件夹中显示',
+                onclick: () => revealConfigExternal(file)
+              },
+              icon('reveal', 'icon-sm')
             )
           )
         )
       );
     }
-    panel.append(list);
-    panel.append(
+    body.append(list);
+    body.append(
       h('div', {
         class: 'mods-no-results is-hidden',
         id: 'configs-no-results',
@@ -3349,6 +5221,14 @@
     }
   }
 
+  async function revealConfigExternal(file) {
+    try {
+      await api.configs.reveal(state.gameSlug, state.profileId, file.path);
+    } catch (error) {
+      toast(errorText(error), true);
+    }
+  }
+
   async function openConfigEditor(file) {
     const game = state.gameSlug;
     const profileId = state.profileId;
@@ -3360,6 +5240,7 @@
       name: file.name,
       path: file.path,
       items: [],
+      query: '',
       loading: true,
       error: null,
       saving: false
@@ -3412,7 +5293,6 @@
       const tab = currentTab();
       if (tab) tab.editor = null;
       configEditor = null;
-      toast('配置已保存');
       prepareConfigs(true);
       render();
     } catch (error) {
@@ -3432,6 +5312,40 @@
     );
 
     const body = h('div', { class: 'config-editor-body' });
+    const entryGroups = [];
+
+    const searchInput = h('input', {
+      type: 'text',
+      class: 'browser-input',
+      placeholder: '搜索配置项或说明…',
+      'aria-label': '搜索配置项',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      value: editor.query || '',
+      disabled: Boolean(editor.loading || editor.error),
+      oninput: (event) => {
+        editor.query = event.target.value;
+        applyConfigEntryFilter();
+      },
+      onkeydown: (event) => {
+        if (event.key === 'Escape') {
+          event.target.value = '';
+          editor.query = '';
+          applyConfigEntryFilter();
+        }
+      }
+    });
+
+    const toolbar = h(
+      'div',
+      { class: 'browser-search-row config-editor-toolbar' },
+      h('div', { class: 'browser-search' }, icon('search', 'icon-sm'), searchInput)
+    );
+
+    const noResults = h('div', {
+      class: 'mods-no-results is-hidden',
+      text: '没有找到匹配的配置项。'
+    });
 
     if (editor.loading) {
       body.append(
@@ -3456,25 +5370,42 @@
       let entryCount = 0;
 
       for (const group of groups) {
-        if (group.name) {
-          body.append(h('h3', { class: 'config-section-title', text: group.name }));
-        }
+        const title = group.name
+          ? h('h3', { class: 'config-section-title', text: group.name })
+          : null;
+        if (title) body.append(title);
+
+        const entries = [];
         for (const entry of group.entries) {
           entryCount += 1;
-          body.append(
+          // 分组名、键、值和说明都参与搜索
+          const search = [group.name, entry.item.key, entry.item.value, entry.comments]
+            .join(' ')
+            .toLowerCase();
+          const row = h(
+            'div',
+            { class: 'config-entry', dataset: { search } },
             h(
               'div',
-              { class: 'config-entry' },
-              h(
-                'div',
-                { class: 'config-entry-info' },
-                h('div', { class: 'config-key', text: entry.item.key }),
-                entry.comments ? h('div', { class: 'config-help', text: entry.comments }) : null
-              ),
-              h('div', { class: 'config-entry-control' }, buildConfigControl(entry.item))
+              { class: 'config-entry-info' },
+              h('div', { class: 'config-key', text: entry.item.key }),
+              entry.comments ? h('div', { class: 'config-help', text: entry.comments }) : null
+            ),
+            h(
+              'div',
+              { class: 'config-entry-control' },
+              buildConfigControl(entry.item, entry.acceptableValues)
             )
           );
+          body.append(row);
+          entries.push(row);
         }
+
+        entryGroups.push({
+          title,
+          entries,
+          name: String(group.name || '').toLowerCase()
+        });
       }
 
       if (entryCount === 0) {
@@ -3486,8 +5417,36 @@
             h('span', { text: '该文件只包含注释或无法识别的行。' })
           )
         );
+      } else {
+        body.append(noResults);
       }
     }
+
+    function applyConfigEntryFilter() {
+      const query = String(editor.query || '').trim().toLowerCase();
+      let visible = 0;
+
+      for (const group of entryGroups) {
+        const sectionMatch = Boolean(query) && group.name.includes(query);
+        let groupVisible = 0;
+
+        for (const row of group.entries) {
+          const match =
+            !query || sectionMatch || String(row.dataset.search || '').includes(query);
+          row.classList.toggle('is-hidden', !match);
+          if (match) groupVisible += 1;
+        }
+
+        if (group.title) {
+          group.title.classList.toggle('is-hidden', Boolean(query) && groupVisible === 0);
+        }
+        visible += groupVisible;
+      }
+
+      noResults.classList.toggle('is-hidden', !query || visible > 0);
+    }
+
+    applyConfigEntryFilter();
 
     const footer = h(
       'div',
@@ -3509,7 +5468,14 @@
       )
     );
 
-    return h('section', { class: 'panel content-panel config-editor-panel' }, head, body, footer);
+    return h(
+      'section',
+      { class: 'panel content-panel config-editor-panel' },
+      head,
+      toolbar,
+      body,
+      footer
+    );
   }
 
   function parseConfigItems(content) {
@@ -3573,7 +5539,8 @@
       if (item.type === 'entry') {
         current.entries.push({
           item,
-          comments: pendingComments.join('\n')
+          comments: pendingComments.join('\n'),
+          acceptableValues: parseAcceptableValues(pendingComments)
         });
         pendingComments = [];
         continue;
@@ -3588,6 +5555,24 @@
     return groups.filter((group) => group.name || group.entries.length > 0);
   }
 
+  // BepInEx ConfigurationManager 生成的注释里会带「Acceptable values: a, b, c」。
+  // 纯数值范围（0 - 100 / [0, 100]）不是候选项，不能拆成下拉框。
+  function parseAcceptableValues(comments) {
+    for (const comment of comments || []) {
+      const match = String(comment).match(/^acceptable values?\s*:\s*(.*)$/i);
+      if (!match) continue;
+
+      const text = match[1].trim();
+      if (!text) return null;
+      if (/^-?\d+(?:\.\d+)?\s*(?:-|~|to)\s*-?\d+(?:\.\d+)?$/i.test(text)) return null;
+      if (/^[[(]\s*-?\d+(?:\.\d+)?\s*,\s*-?\d+(?:\.\d+)?\s*[\])]$/.test(text)) return null;
+
+      const values = [...new Set(text.split(',').map((value) => value.trim()).filter(Boolean))];
+      return values.length > 0 ? values : null;
+    }
+    return null;
+  }
+
   function configValueKind(value) {
     const text = String(value || '').trim();
     if (/^(true|false)$/i.test(text)) return 'boolean';
@@ -3596,8 +5581,29 @@
     return 'text';
   }
 
-  function buildConfigControl(item) {
+  function buildConfigControl(item, acceptableValues) {
     const kind = configValueKind(item.value);
+
+    // 有候选值时用下拉框（布尔值仍用开关，更直观）
+    if (kind !== 'boolean' && Array.isArray(acceptableValues) && acceptableValues.length > 0) {
+      const current = String(item.value || '').trim();
+      const options = [...acceptableValues];
+      // 当前值不在候选项里时保留它，避免打开编辑器后旧配置被强制改成第一项
+      if (!options.includes(current)) options.unshift(current);
+
+      const select = h(
+        'select',
+        { class: 'config-select', 'aria-label': item.key },
+        ...options.map((value) =>
+          h('option', { value, text: value === '' ? '（空）' : value })
+        )
+      );
+      select.value = current;
+      select.addEventListener('change', () => {
+        item.value = select.value;
+      });
+      return select;
+    }
 
     if (kind === 'boolean') {
       const input = h('input', { type: 'checkbox', 'aria-label': item.key });
@@ -3663,7 +5669,7 @@
 
     return h(
       'section',
-      { class: 'panel content-panel downloads-panel' },
+      { class: 'panel content-panel page-panel downloads-panel' },
       h('div', { class: 'content-head' }, h('h2', { text: '下载' }), count),
       list
     );
@@ -3725,10 +5731,11 @@
     if (scrollTop > 0) list.scrollTop = scrollTop;
   }
 
-  function updateDownloadCard(card, task) {
-    // 结构变了（状态切换、出错、子项增减）才重建，否则原地更新保住 transition
+  function updateDownloadCard(card, task, options) {
+    // 结构变了（状态切换、出错、子项增减）才重建，否则原地更新保住 transition。
+    // options 必须沿用原卡片的设置：下载弹窗里的卡片不显示卡片级操作，重建时不能加回来。
     if (card.dataset.structure !== downloadStructureKey(task)) {
-      const next = buildDownloadCard(task);
+      const next = buildDownloadCard(task, options);
       card.replaceWith(next);
       return next;
     }
@@ -3749,8 +5756,11 @@
       if (!stepEl) return;
       const operation =
         typeof step.operationProgress === 'number' ? step.operationProgress : step.progress;
+      const stepPercent = Math.round((operation || 0) * 100);
       const stepFill = stepEl.querySelector('.progress-fill');
-      if (stepFill) stepFill.style.width = `${Math.round((operation || 0) * 100)}%`;
+      if (stepFill) stepFill.style.width = `${stepPercent}%`;
+      const stepPercentEl = stepEl.querySelector('.download-step-percent');
+      if (stepPercentEl) stepPercentEl.textContent = `${stepPercent}%`;
     });
 
     return card;
@@ -3762,6 +5772,40 @@
     const fill = h('div', { class: 'progress-fill' });
     fill.style.width = `${percent}%`;
     const showActions = !options || options.showActions !== false;
+    const active = ACTIVE_DOWNLOAD_STATES.has(task.status);
+
+    // 卡片底部动作：进行中 → 暂停 / 继续 + 取消；失败 → 重试 + 移除；已取消 → 移除。
+    // 实现方法：取消按钮调 downloads:cancel，主进程会中断下载 / 解压并回滚已写入的文件。
+    let actions = null;
+    if (showActions && active) {
+      actions = h(
+        'div',
+        { class: 'download-actions' },
+        task.status === 'paused'
+          ? buildDownloadResumeButton(task)
+          : PAUSABLE_DOWNLOAD_STATES.has(task.status)
+            ? buildDownloadPauseButton(task)
+            : null,
+        buildDownloadCancelButton(task)
+      );
+    } else if (showActions && (task.status === 'error' || task.status === 'cancelled')) {
+      actions = h(
+        'div',
+        { class: 'download-actions' },
+        task.status === 'error' ? buildDownloadRetryButton(task) : null,
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn small icon-only',
+            title: '移除下载任务',
+            'aria-label': '移除下载任务',
+            onclick: () => dismissDownload(task.id)
+          },
+          icon('close', 'icon-sm')
+        )
+      );
+    }
 
     return h(
       'div',
@@ -3784,25 +5828,74 @@
       h('div', { class: 'progress-track', title: '总进度' }, fill),
       buildDownloadSteps(task),
       task.error ? h('div', { class: 'download-error', text: task.error }) : null,
-      task.status === 'error' && showActions
-        ? h(
-            'div',
-            { class: 'download-actions' },
-            buildDownloadRetryButton(task),
-            h(
-              'button',
-              {
-                type: 'button',
-                class: 'btn small icon-only',
-                title: '移除下载任务',
-                'aria-label': '移除下载任务',
-                onclick: () => dismissDownload(task.id)
-              },
-              icon('close', 'icon-sm')
-            )
-          )
-        : null
+      actions
     );
+  }
+
+  // 暂停任务：排队中的直接挂在队列外；正在下载的停在下一个数据块，解压停在下一个文件
+  function buildDownloadPauseButton(task) {
+    const button = h(
+      'button',
+      { type: 'button', class: 'btn small', title: '暂停下载，已下载的进度会保留' },
+      '暂停'
+    );
+    button.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      button.disabled = true;
+      button.textContent = '暂停中…';
+      try {
+        await api.downloads.pause(task.id);
+      } catch (error) {
+        button.disabled = false;
+        button.textContent = '暂停';
+        toast(errorText(error), true);
+      }
+    });
+    return button;
+  }
+
+  function buildDownloadResumeButton(task) {
+    const button = h(
+      'button',
+      { type: 'button', class: 'btn small primary', title: '继续下载' },
+      '继续'
+    );
+    button.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      button.disabled = true;
+      button.textContent = '继续中…';
+      try {
+        await api.downloads.resume(task.id);
+      } catch (error) {
+        button.disabled = false;
+        button.textContent = '继续';
+        toast(errorText(error), true);
+      }
+    });
+    return button;
+  }
+
+  // 取消进行中的任务：主进程中断下载 / 解压并回滚已写入的文件
+  function buildDownloadCancelButton(task, label) {
+    const text = label || '取消';
+    const button = h(
+      'button',
+      { type: 'button', class: 'btn small', title: '取消这次下载并清理已写入的文件' },
+      text
+    );
+    button.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      button.disabled = true;
+      button.textContent = '取消中…';
+      try {
+        await api.downloads.cancel(task.id);
+      } catch (error) {
+        button.disabled = false;
+        button.textContent = text;
+        toast(errorText(error), true);
+      }
+    });
+    return button;
   }
 
   // 失败任务的重试（重新跑整个任务，已装好的部分会自动跳过）
@@ -3851,6 +5944,16 @@
       const percent = Math.round((operation || 0) * 100);
       const fill = h('div', { class: 'progress-fill' });
       fill.style.width = `${percent}%`;
+      const showProgress =
+        step.status === 'downloading' ||
+        step.status === 'extracting' ||
+        step.status === 'done' ||
+        step.status === 'error';
+      // .r2z 导入等含多个子项的任务：允许单独取消正在下载 / 等待中的某一项
+      const canCancelStep =
+        task.kind === 'import' &&
+        ACTIVE_DOWNLOAD_STATES.has(task.status) &&
+        PENDING_STEP_STATES.has(step.status);
 
       wrap.append(
         h(
@@ -3864,7 +5967,16 @@
               class: 'download-step-version',
               text: step.version ? `v${step.version}` : ''
             }),
-            h('span', { class: 'download-step-status', text: stepStatusLabel(step.status) })
+            h('span', {
+              class: 'download-step-status',
+              text:
+                task.status === 'paused' && PENDING_STEP_STATES.has(step.status)
+                  ? '已暂停'
+                  : stepStatusLabel(step.status)
+            }),
+            showProgress
+              ? h('span', { class: 'download-step-percent', text: `${percent}%` })
+              : null
           ),
           step.status === 'downloading' || step.status === 'extracting'
             ? h('div', { class: 'progress-track tiny', title: '当前操作进度' }, fill)
@@ -3872,6 +5984,9 @@
           step.error ? h('div', { class: 'download-step-error', text: step.error }) : null,
           step.status === 'error' && task.kind !== 'local'
             ? h('div', { class: 'download-step-actions' }, buildStepRetryButton(task, step))
+            : null,
+          canCancelStep
+            ? h('div', { class: 'download-step-actions' }, buildStepCancelButton(task, step))
             : null
         )
       );
@@ -3879,12 +5994,32 @@
     return wrap;
   }
 
+  // 只取消导入任务里的某一项：待下载的直接跳过，正在下载的中断该项并清理临时文件
+  function buildStepCancelButton(task, step) {
+    const button = h('button', { type: 'button', class: 'btn small' }, '取消该项');
+    button.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      button.disabled = true;
+      button.textContent = '取消中…';
+      try {
+        await api.downloads.cancelStep(task.id, step.key);
+      } catch (error) {
+        button.disabled = false;
+        button.textContent = '取消该项';
+        toast(errorText(error), true);
+      }
+    });
+    return button;
+  }
+
   function downloadStatusLabel(status) {
     if (status === 'queued') return '等待中';
     if (status === 'downloading') return '下载并安装中';
     if (status === 'extracting') return '正在解压';
+    if (status === 'paused') return '已暂停';
     if (status === 'done') return '已完成';
     if (status === 'error') return '安装失败';
+    if (status === 'cancelled') return '已取消';
     return status;
   }
 
@@ -3895,6 +6030,7 @@
     if (status === 'done') return '完成';
     if (status === 'skipped') return '已安装';
     if (status === 'error') return '失败';
+    if (status === 'cancelled') return '已取消';
     return status;
   }
 
@@ -3959,31 +6095,28 @@
 
     const filters = h(
       'div',
-      { class: 'browser-filters' },
+      { class: 'browser-filters page-toolbar' },
+      h('div', { class: 'browser-search' }, icon('search'), searchInput),
       deprecatedChip,
-      h('span', { class: 'spacer' }),
       sortSelect
     );
 
-    const searchRow = h(
-      'div',
-      { class: 'browser-search-row' },
-      h('div', { class: 'browser-search' }, icon('search'), searchInput)
-    );
+    const footerTotal = h('span', { class: 'page-footer-total', text: '加载中' });
 
     const panel = h(
       'section',
-      { class: 'panel content-panel browser-panel' },
+      { class: 'panel content-panel page-panel browser-panel' },
       h(
         'div',
-        { class: 'browser-head' },
-        h('div', { class: 'content-head' }, h('h2', { text: '下载模组' }), count),
+        { class: 'content-head' },
+        h('h2', { text: '获取模组' }),
+        count,
+        h('span', { class: 'spacer' }),
         h('div', { class: 'browser-tools' }, refreshButton)
       ),
       filters,
-      searchRow,
       list,
-      pager
+      h('div', { class: 'page-footer' }, footerTotal, pager)
     );
 
     if (browser.slug !== game.identifier || browser.loading) {
@@ -4005,6 +6138,7 @@
 
     if (browser.error && browser.packages.length === 0) {
       count.textContent = '—';
+      footerTotal.textContent = '—';
       searchInput.disabled = true;
       list.append(
         h(
@@ -4088,7 +6222,7 @@
   }
 
   function updateBrowserResults(browser, count, list, pager) {
-    // 和 r2modman 一致：按空格/下划线拆分关键词，包名去掉空格和下划线后再做包含匹配
+    // 按空格/下划线拆分关键词，包名去掉空格和下划线后再做包含匹配
     const keys = browser.query
       .trim()
       .toLowerCase()
@@ -4117,6 +6251,8 @@
     const page = Math.min(Math.max(1, browser.page), totalPages);
     browser.page = page;
     count.textContent = `${filtered.length} 个`;
+    const footerTotal = list.closest('.browser-panel')?.querySelector('.page-footer-total');
+    if (footerTotal) footerTotal.textContent = `共 ${filtered.length} 个`;
 
     list.replaceChildren();
     const slice = filtered.slice((page - 1) * MODS_PAGE_SIZE, page * MODS_PAGE_SIZE);
@@ -4314,60 +6450,116 @@
     return wrap;
   }
 
+  /* ---------- Thunderstore 包列表（单一缓存 + revision 协议） ---------- */
+
   const REMOTE_CACHE_TTL = 10 * 60 * 1000;
-  const REMOTE_CACHE_LIMIT = 20;
-  const remotePackageCache = new Map(); // slug -> { map, fetchedAt }
+  // 只保留最近几个社区：单个大社区的列表就有几万个对象，缓存太多会白占内存
+  const REMOTE_CACHE_LIMIT = 6;
+  // 每个社区只保留一份数据：原始包数组（已就地补上搜索字段）、按包名索引、revision、是否过期。
+  // 实现方法：主进程返回的列表带 revision，渲染层下次请求时把它回传；
+  // 数据没有变化时主进程不再传输（几 MB 的列表），打开游戏 / 切换页面都不会重复搬运。
+  const remotePackageStore = new Map();
   const remotePackageRequests = new Map();
-  const updateCheckAt = new Map();
 
-  function remotePackagesForGame() {
-    return remotePackagesFor(state.gameSlug);
-  }
-
-  function storeRemotePackages(slug, map) {
-    remotePackageCache.delete(slug);
-    remotePackageCache.set(slug, { map, fetchedAt: Date.now() });
-    while (remotePackageCache.size > REMOTE_CACHE_LIMIT) {
-      const oldest = remotePackageCache.keys().next().value;
-      remotePackageCache.delete(oldest);
+  function trimRemoteStore() {
+    while (remotePackageStore.size > REMOTE_CACHE_LIMIT) {
+      const oldest = remotePackageStore.keys().next().value;
+      if (oldest === undefined) break;
+      remotePackageStore.delete(oldest);
     }
   }
 
-  function normalizeRemotePackages(data) {
+  // 给包补上搜索字段。实现方法：就地修改收到的对象，不再为每个包创建副本——
+  // 5 万个包时复制一份会多占几十 MB 内存，并让每次刷新多花上百毫秒。
+  function decoratePackageList(packages) {
+    for (const pkg of packages) {
+      if (pkg.searchName !== undefined) continue;
+      pkg.searchName = `${pkg.name} ${pkg.fullName}`.replace(/[ _]/g, '').toLowerCase();
+      pkg.searchText = `${pkg.owner} ${pkg.description}`.toLowerCase();
+    }
+    return packages;
+  }
+
+  function buildPackageMap(packages) {
     const map = new Map();
-    for (const pkg of data && Array.isArray(data.packages) ? data.packages : []) {
-      map.set(String(pkg.fullName || '').toLowerCase(), pkg);
-    }
+    for (const pkg of packages) map.set(String(pkg.fullName || '').toLowerCase(), pkg);
     return map;
+  }
+
+  // 主进程传过来的是列表 JSON 的字节（ArrayBuffer / Uint8Array）
+  function decodePackagePayload(result) {
+    if (!result || !result.data) return null;
+    try {
+      const bytes = result.data instanceof Uint8Array ? result.data : new Uint8Array(result.data);
+      return JSON.parse(new TextDecoder().decode(bytes));
+    } catch {
+      return null;
+    }
+  }
+
+  function storeRemotePackages(slug, result) {
+    const previous = remotePackageStore.get(slug);
+    const decoded = decodePackagePayload(result);
+    const list = decoratePackageList(
+      decoded ? decoded.packages || [] : previous ? previous.list : []
+    );
+
+    const entry = {
+      revision: result.revision || (previous && previous.revision) || null,
+      list,
+      map: buildPackageMap(list),
+      fetchedAt: result.fetchedAt || (previous && previous.fetchedAt) || Date.now(),
+      stale: Boolean(result.stale),
+      checkedAt: Date.now(),
+      failedAt: 0
+    };
+
+    remotePackageStore.delete(slug);
+    remotePackageStore.set(slug, entry);
+    trimRemoteStore();
+    return entry;
   }
 
   function remotePackagesFor(slug, options) {
     if (!slug) return Promise.resolve(new Map());
 
     const force = Boolean(options && options.force);
-    const cached = remotePackageCache.get(slug);
-    // 10 分钟内直接复用；超过 TTL 自动重新拉取，挂机久了也能看到新版本
-    if (!force && cached && Date.now() - cached.fetchedAt < REMOTE_CACHE_TTL) {
+    const cached = remotePackageStore.get(slug);
+
+    // 10 分钟内且没有被标记过期：直接复用（不再发请求、也不再传输数据）
+    if (!force && cached && !cached.stale && Date.now() - cached.checkedAt < REMOTE_CACHE_TTL) {
       return Promise.resolve(cached.map);
     }
 
-    // 缓存过期或显式要求刷新时真正走网络，首次加载先读主进程缓存
-    const useRefresh = force || Boolean(cached);
-    const requestKey = `${slug}:${useRefresh ? 'refresh' : 'cache'}`;
+    const requestKey = `${slug}:${force ? 'refresh' : 'auto'}`;
     const pending = remotePackageRequests.get(requestKey);
     if (pending) return pending;
 
-    const request = (useRefresh ? api.mods.refresh(slug) : api.mods.list(slug))
-      .then((data) => {
-        const map = normalizeRemotePackages(data);
-        storeRemotePackages(slug, map);
-        return map;
+    // 请求时带上已知 revision：缓存没变化时主进程只回 revision，不回数据
+    const request = (force
+      ? api.mods.refresh(slug, cached && cached.revision)
+      : api.mods.list(slug, cached && cached.revision)
+    )
+      .then((result) => {
+        const entry = storeRemotePackages(slug, result);
+        // 极端情况：本地缓存刚被 LRU 淘汰，而主进程认为数据没变化、没有回传数据。
+        // 这时补一次「不带 revision」的请求把列表取回来，避免界面显示成空列表。
+        if (entry.list.length === 0 && !result.data) {
+          return api.mods
+            .list(slug)
+            .then((full) => storeRemotePackages(slug, full).map)
+            .catch(() => entry.map);
+        }
+        return entry.map;
       })
-      // 网络失败时退回旧缓存；延迟 1 分钟再重试，避免连续失败时反复请求
+      // 网络失败时退回旧缓存；把检查时间后移一分钟，避免连续失败时反复请求
       .catch(() => {
-        if (!cached) return new Map();
-        cached.fetchedAt = Date.now() - REMOTE_CACHE_TTL + 60 * 1000;
-        return cached.map;
+        const entry = remotePackageStore.get(slug);
+        if (!entry) return new Map();
+        entry.stale = true;
+        entry.failedAt = Date.now();
+        entry.checkedAt = Date.now() - REMOTE_CACHE_TTL + 60 * 1000;
+        return entry.map;
       })
       .finally(() => remotePackageRequests.delete(requestKey));
 
@@ -4375,12 +6567,23 @@
     return request;
   }
 
-  // 每次打开模组列表（或列表自动刷新）时查一次更新；5 分钟内复用已拉取的列表，避免重复请求。
-  function shouldRefreshUpdateCheck(slug) {
-    const last = updateCheckAt.get(slug) || 0;
-    if (Date.now() - last < 5 * 60 * 1000) return false;
-    updateCheckAt.set(slug, Date.now());
-    return true;
+  function remotePackagesForGame() {
+    return remotePackagesFor(state.gameSlug);
+  }
+
+  // 缓存过期时在后台刷新一次，返回是否真的刷新成功。
+  // 实现方法：只看「数据是否过期」决定要不要联网，不再每次进入模组列表都强制整表下载；
+  // 同一社区的并发请求由 remotePackagesFor 内部的请求表合并；
+  // 刷新失败后 60 秒内不再重试，避免「重绘 → 再刷新 → 失败」的循环。
+  async function remotePackagesAfterRefresh(slug) {
+    const before = remotePackageStore.get(slug);
+    if (before && !before.stale) return false;
+    if (before && before.failedAt && Date.now() - before.failedAt < 60 * 1000) return false;
+
+    await remotePackagesFor(slug, { force: Boolean(before) });
+
+    const after = remotePackageStore.get(slug);
+    return Boolean(after && !after.stale);
   }
 
   function ignoredUpdateKey(game, profileId) {
@@ -4645,6 +6848,8 @@
 
   function goHome() {
     if (state.view === 'home') return;
+    // 关闭动画：页面缩回游戏库里这张游戏的卡片
+    requestCloseTransition({ slug: state.gameSlug });
     stashTabState();
     state.view = 'home';
     state.gameSlug = null;
@@ -4676,7 +6881,14 @@
 
   async function openGame(slug) {
     const game = findGame(slug);
-    if (!game) return;
+    if (!game) {
+      pendingPageTransition = null;
+      return;
+    }
+    // 动画中切标签/切游戏也立即响应（skip 旧过渡，不做套装动画）
+    interruptPageTransition();
+
+    rememberRecentGame(slug);
 
     // 新游戏还没配置路径时静默检测一次：成功直接写入，失败不打扰用户
     maybeAutoDetectGamePath(game);
@@ -4696,14 +6908,17 @@
     state.stage = 'loading';
     state.section = tab.section || 'mods';
     configEditor = null;
-    // 先读本地缓存把列表画出来（有缓存时 list 立即返回），再后台预取；
-    // 两者互不阻塞，预取失败也不会让侧边栏数量一直是空的
-    const applyGamePackages = (data) => {
+    // 打开游戏只发一次列表请求。
+    // 实现方法：remotePackagesFor 内部去重并带 revision——缓存命中时主进程只回 revision（不传数据）；
+    // 数据过期才在后台刷新一次，刷新完成后再把列表画出来。旧实现是 list → prefetch → list 三次整表传输。
+    const applyGamePackages = () => {
       if (state.gameSlug !== slug) return;
+      const entry = remotePackageStore.get(slug);
+      if (!entry) return;
       const sameGame = state.browser.slug === slug;
       if (sameGame && state.browser.packages.length > 0) {
         // 已经有旧缓存：只替换数据并同步列表/数量，不重置搜索和分页
-        applyBrowserData(data);
+        applyBrowserData(entry.list, entry.fetchedAt);
         if (state.section === 'download' && browserView && browserView.slug === slug) {
           updateBrowserResults(
             state.browser,
@@ -4727,18 +6942,17 @@
         hideDeprecated: sameGame ? state.browser.hideDeprecated : true,
         sort: sameGame ? state.browser.sort : 'default'
       };
-      applyBrowserData(data);
+      applyBrowserData(entry.list, entry.fetchedAt);
       render();
     };
-    api.mods.list(slug).then(applyGamePackages).catch(() => {});
-    api.mods
-      .prefetch(slug)
+
+    remotePackagesFor(slug)
       .then(() => {
-        if (state.gameSlug !== slug) return null;
-        return api.mods.list(slug);
-      })
-      .then((data) => {
-        if (data) applyGamePackages(data);
+        applyGamePackages();
+        const entry = remotePackageStore.get(slug);
+        if (!entry || !entry.stale || state.gameSlug !== slug) return null;
+        // 过期数据先用着，后台刷新完成后再更新列表
+        return remotePackagesFor(slug, { force: true }).then(() => applyGamePackages());
       })
       .catch(() => {});
     render();
@@ -4770,6 +6984,8 @@
 
         if (state.section === 'download') prepareBrowser();
         if (state.section === 'config') prepareConfigs();
+        // 每次回到工作区都获取一次最新模组列表，进度显示在底部状态栏
+        startWorkspaceModRefresh(slug);
       } else {
         activeTab.entered = false;
         activeTab.profileId = null;
@@ -4845,6 +7061,9 @@
     persistActiveProfile(id);
     render();
 
+    // 进入工作区先获取一次最新模组列表（进度显示在状态栏）
+    startWorkspaceModRefresh(state.gameSlug);
+
     // 进入配置后重新读一次磁盘，拿到最新的已安装 Mod 列表
     const game = state.gameSlug;
     refreshProfiles(game).then((profiles) => {
@@ -4866,6 +7085,8 @@
   }
 
   function switchProfile() {
+    // 关闭动画：工作区缩回配置选择页里这张配置的卡片
+    requestCloseTransition({ profileId: state.profileId });
     const tab = currentTab();
     if (tab) {
       tab.entered = false;
@@ -4888,6 +7109,8 @@
 
   function setSection(section) {
     if (state.section === section) return;
+    // 动画中切分区立即响应
+    interruptPageTransition();
     if (configEditor && section !== 'config') {
       const tab = currentTab();
       if (tab) tab.editor = null;
@@ -4957,7 +7180,6 @@
           ...(state.settings.gamePaths || {}),
           [slug]: normalizeDriveLetter(result.path)
         };
-        toast('已设置游戏路径');
         render();
         return result.path;
       }
@@ -4977,7 +7199,6 @@
       if (!next) {
         // store 只接受 null 来删除键，空字符串会被忽略
         state.settings = await api.settings.update({ gamePaths: { [slug]: null } });
-        toast('已清除游戏路径');
         render();
         return;
       }
@@ -4994,7 +7215,6 @@
       }
 
       state.settings = await api.settings.update({ gamePaths: { [slug]: next } });
-      toast('已保存游戏路径');
       render();
     } catch (error) {
       toast(errorText(error), true);
@@ -5015,7 +7235,6 @@
       const result = await api.game.detectPath(slug, game.name || '');
       if (result && result.path) {
         state.settings = await api.settings.update({ gamePaths: { [slug]: result.path } });
-        toast('已自动检测到游戏路径');
         render();
         return;
       }
@@ -5126,6 +7345,124 @@
     }
   }
 
+  // 添加到桌面：快捷方式只记录游戏、配置和启动方式，双击时再读取当前 Mod 状态
+  function openDesktopShortcutModal(game, profile) {
+    if (!game || !profile) return;
+    if (typeof api.app.createDesktopShortcut !== 'function') {
+      toast('当前版本不支持创建桌面快捷方式', true);
+      return;
+    }
+
+    const currentMode = ['steam', 'direct', 'custom'].includes(state.settings.launchMode)
+      ? state.settings.launchMode
+      : 'steam';
+    let mode = currentMode;
+    let closed = false;
+
+    const radioGroup = h('div', { class: 'radio-group' });
+    for (const [value, title, description] of [
+      ['steam', 'Steam 启动', '通过 Steam 启动游戏，并加载当前配置的 Mod'],
+      ['direct', '直接启动', '直接运行游戏程序，并加载当前配置的 Mod'],
+      ['custom', '自定义程序', '使用设置里的自定义启动程序']
+    ]) {
+      const radio = h('input', {
+        type: 'radio',
+        name: 'desktop-launch-mode',
+        value,
+        checked: mode === value
+      });
+      radio.addEventListener('change', () => {
+        if (radio.checked) mode = value;
+      });
+
+      radioGroup.append(
+        h(
+          'label',
+          { class: 'radio-row' },
+          radio,
+          h(
+            'span',
+            { class: 'radio-text' },
+            h('span', { class: 'radio-title', text: title }),
+            h('span', { class: 'radio-desc', text: description })
+          )
+        )
+      );
+    }
+
+    const addButton = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn primary',
+        onclick: async () => {
+          addButton.disabled = true;
+          addButton.textContent = '正在添加…';
+          try {
+            const shortcutPath = await api.app.createDesktopShortcut({
+              game: game.identifier,
+              profileId: profile.id,
+              launchMode: mode
+            });
+            const fileName = String(shortcutPath || '').split(/[\\/]/).pop();
+            toast(fileName ? `已添加到桌面：${fileName}` : '已添加到桌面');
+            close();
+          } catch (error) {
+            addButton.disabled = false;
+            addButton.textContent = '添加';
+            toast(errorText(error), true);
+          }
+        }
+      },
+      '添加'
+    );
+
+    const overlay = h(
+      'div',
+      {
+        class: 'modal-overlay',
+        onmousedown: (event) => {
+          if (event.target === overlay) close();
+        }
+      },
+      h(
+        'div',
+        { class: 'modal desktop-shortcut-modal' },
+        h('h2', { text: '添加到桌面' }),
+        h('p', {
+          class: 'desktop-shortcut-desc',
+          text: `为「${gameDisplayName(game)}」的配置「${profile.name}」创建桌面快捷方式。`
+        }),
+        h('div', { class: 'field-label', text: '双击快捷方式时使用' }),
+        radioGroup,
+        h('p', {
+          class: 'desktop-shortcut-hint',
+          text: '启动方式按这里的选择；Mod 启用状态和启动参数会在双击时读取最新设置。'
+        }),
+        h(
+          'div',
+          { class: 'modal-actions' },
+          h('button', { type: 'button', class: 'btn', onclick: () => close() }, '取消'),
+          addButton
+        )
+      )
+    );
+
+    function close() {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener('keydown', onKeyDown);
+      overlay.remove();
+    }
+
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') close();
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    els.modalRoot.append(overlay);
+  }
+
   function showLaunchNotice(slug, modded) {
     const tab = state.tabs.find((item) => item.slug === slug);
     if (!tab) return;
@@ -5199,21 +7536,18 @@
     fetchBrowser(slug, force);
   }
 
-  function applyBrowserData(data) {
-    const packages = Array.isArray(data.packages) ? data.packages : [];
-    state.browser.packages = packages.map((mod) => ({
-      ...mod,
-      // 包名/全名去掉空格和下划线，兼容 "BlueArchive" 搜 "Blue_Archive" 这类写法
-      searchName: `${mod.name} ${mod.fullName}`.replace(/[ _]/g, '').toLowerCase(),
-      searchText: `${mod.owner} ${mod.description}`.toLowerCase()
-    }));
-    state.browser.fetchedAt = data.fetchedAt || Date.now();
+  // 把 store 里的列表接到界面状态上。
+  // 实现方法：直接引用缓存里的数组（搜索字段已由 decoratePackageList 就地补齐），
+  // 不再为每个包创建副本。
+  function applyBrowserData(packages, fetchedAt) {
+    state.browser.packages = decoratePackageList(Array.isArray(packages) ? packages : []);
+    state.browser.fetchedAt = fetchedAt || Date.now();
     state.browser.error = null;
     syncBrowserNavCount();
   }
 
   // 侧边栏「获取模组」的数量始终跟随 state.browser，后台静默刷新后数字也要一起变，
-  // 不能等下一次整页渲染才更新（r2modman 的侧边栏数字就是同源派生值）
+  // 不能等下一次整页渲染才更新
   function syncBrowserNavCount() {
     if (state.view !== 'game' || state.stage !== 'workspace') return;
     const countEl = els.main.querySelector('.nav-item[data-nav="download"] .nav-count');
@@ -5225,13 +7559,17 @@
 
   async function fetchBrowser(slug, force) {
     try {
-      const data = force ? await api.mods.refresh(slug) : await api.mods.list(slug);
+      // 统一走 remotePackagesFor：按社区去重、带 revision、过期才联网
+      await remotePackagesFor(slug, { force });
       if (state.browser.slug !== slug) return;
 
-      applyBrowserData(data);
+      const entry = remotePackageStore.get(slug);
+      if (!entry) throw new Error('Mod 列表加载失败');
+
+      applyBrowserData(entry.list, entry.fetchedAt);
       state.browser.loading = false;
 
-      const needsBackgroundRefresh = !force && data.stale;
+      const needsBackgroundRefresh = !force && entry.stale;
       state.browser.refreshing = Boolean(needsBackgroundRefresh);
       render();
 
@@ -5250,9 +7588,10 @@
 
   async function refreshBrowserSilently(slug) {
     try {
-      const data = await api.mods.refresh(slug);
+      await remotePackagesFor(slug, { force: true });
       if (state.browser.slug !== slug) return;
-      applyBrowserData(data);
+      const entry = remotePackageStore.get(slug);
+      if (entry) applyBrowserData(entry.list, entry.fetchedAt);
     } catch {
       // Keep the cached list if a background refresh fails.
     }
@@ -5273,6 +7612,7 @@
   }
 
   function renderTabs() {
+    els.titlebar.classList.toggle('has-tabs', state.tabs.length > 0);
     els.homeTab.classList.toggle('is-active', state.view === 'home');
     els.tabStrip.replaceChildren();
 
@@ -5333,7 +7673,7 @@
           }
         },
         buildGameArt(game, 'sm'),
-        h('span', { class: 'tab-label', text: game.name }),
+        h('span', { class: 'tab-label', text: gameDisplayName(game) }),
         h(
           'button',
           {
@@ -5445,7 +7785,6 @@
     try {
       const profile = await api.profiles.create(state.gameSlug, name);
       upsertProfile(profile);
-      toast(`已创建配置「${profile.name}」`);
       enterProfile(profile.id);
     } catch (error) {
       toast(errorText(error), true);
@@ -5496,10 +7835,117 @@
         item.id === oldId ? { ...item, ...updated } : item
       );
       render();
-      toast(`配置已重命名为「${updated.name}」`);
     } catch (error) {
       toast(errorText(error), true);
     }
+  }
+
+  // 导入入口：先选来源（本地 .r2z 文件 / r2modman 配置代码）
+  function openProfileImportSource(game) {
+    let closed = false;
+
+    const codeInput = h('input', {
+      type: 'text',
+      placeholder: '输入分享码',
+      autocomplete: 'off',
+      spellcheck: 'false'
+    });
+
+    const hint = h('p', {
+      class: 'import-source-hint',
+      text: '打开配置 → 设置 → 导出分享码，把得到的分享码粘贴到这里，支持 r2modman、Thunderstore Mod Manager、Gale'
+    });
+
+    const codeButton = h(
+      'button',
+      { type: 'submit', class: 'btn primary' },
+      '导入代码'
+    );
+
+    const form = h(
+      'form',
+      {
+        class: 'modal import-source-modal',
+        onsubmit: (event) => {
+          event.preventDefault();
+          submitCode();
+        }
+      },
+      h('h2', { text: '导入配置' }),
+      h('p', {
+        class: 'import-source-desc',
+        text: '可以从本地 .r2z 文件导入，也可以粘贴 r2modman 分享的配置代码。'
+      }),
+      h(
+        'div',
+        { class: 'modal-actions' },
+        h(
+          'button',
+          {
+            type: 'button',
+            class: 'btn',
+            onclick: () => {
+              close();
+              importProfileArchive(game);
+            }
+          },
+          icon('package', 'icon-sm'),
+          '选择 .r2z 文件'
+        ),
+        h('button', { type: 'button', class: 'btn', onclick: () => close() }, '取消')
+      ),
+      h('div', { class: 'import-source-divider', text: '或使用配置代码' }),
+      h('div', { class: 'field' }, h('label', { text: '配置代码' }), codeInput),
+      hint,
+      h('div', { class: 'modal-actions' }, codeButton)
+    );
+
+    const overlay = h(
+      'div',
+      {
+        class: 'modal-overlay',
+        onmousedown: (event) => {
+          if (event.target === overlay) close();
+        }
+      },
+      form
+    );
+
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') close();
+    };
+
+    function close() {
+      if (closed) return;
+      closed = true;
+      document.removeEventListener('keydown', onKeyDown);
+      overlay.remove();
+    }
+
+    async function submitCode() {
+      const code = codeInput.value.trim();
+      if (!code) {
+        codeInput.focus();
+        return;
+      }
+
+      codeButton.disabled = true;
+      codeButton.textContent = '正在下载…';
+      try {
+        const data = await api.profiles.importProfileCode(game.identifier, code);
+        close();
+        if (data) openProfileImportModal(data);
+      } catch (error) {
+        codeButton.disabled = false;
+        codeButton.textContent = '导入代码';
+        hint.textContent = errorText(error);
+        hint.classList.add('is-error');
+      }
+    }
+
+    els.modalRoot.append(overlay);
+    document.addEventListener('keydown', onKeyDown);
+    setTimeout(() => codeInput.focus(), 30);
   }
 
   async function importProfileArchive(game) {
@@ -5547,34 +7993,86 @@
   function openProfileImportModal(data) {
     const matched = data.mods.filter((mod) => mod.matched);
     const missing = data.mods.filter((mod) => !mod.matched);
+    const targetProfile = data.targetProfile || null;
+    const installedMods = matched.filter((mod) => mod.installed);
+    // 只有「已安装且 .r2z 里版本更高」的 Mod 才需要用户选择是否更新
+    const updatableMods = installedMods.filter(
+      (mod) => compareVersions(mod.version, mod.installedVersion) > 0
+    );
+    // 新 Mod 始终安装，不提供勾选框；已安装且无更新 / 版本更高时保持原样
+    const newMods = matched.filter((mod) => !mod.installed);
+    const installedCount = installedMods.length;
+    const updatableCount = updatableMods.length;
+    const newCount = newMods.length;
+    // 有更新行时给其它行留出同样的缩进，保证图标左边对齐
+    const reserveCheckSpace = updatableCount > 0;
+    const selectedUpdates = new Set(
+      updatableMods.map((mod) => String(mod.packageName || mod.name))
+    );
+    const checkboxes = [];
     let closed = false;
 
     const list = h('div', { class: 'r2z-list' });
     for (const mod of data.mods) {
+      const key = String(mod.packageName || mod.name);
       const subParts = [];
       if (mod.owner) subParts.push(`by ${mod.owner}`);
       if (mod.version) subParts.push(`v${mod.version}`);
       if (!mod.enabled) subParts.push('已禁用');
 
+      const needsUpdate =
+        mod.matched && mod.installed && compareVersions(mod.version, mod.installedVersion) > 0;
+      let checkbox = null;
+      if (needsUpdate) {
+        checkbox = h('input', {
+          type: 'checkbox',
+          class: 'r2z-check',
+          checked: selectedUpdates.has(key),
+          'aria-label': `更新 ${mod.name}`
+        });
+        checkbox.checked = selectedUpdates.has(key);
+        checkbox.addEventListener('change', () => {
+          if (checkbox.checked) selectedUpdates.add(key);
+          else selectedUpdates.delete(key);
+          updateImportSummary();
+        });
+        checkboxes.push({ key, checkbox });
+      } else if (reserveCheckSpace) {
+        checkbox = h('span', { class: 'r2z-check-spacer' });
+      }
+
+      const stateEl = !mod.matched
+        ? h('span', { class: 'r2z-missing' }, icon('alert', 'icon-sm'), '未找到')
+        : mod.installed
+          ? h(
+              'span',
+              {
+                class: `r2z-state is-installed${needsUpdate ? ' is-update' : ''}`,
+                title: `${mod.name} 已安装${mod.installedVersion ? ` v${mod.installedVersion}` : ''}`
+              },
+              needsUpdate
+                ? `已安装 v${mod.installedVersion} · 可更新`
+                : `已安装${mod.installedVersion ? ` v${mod.installedVersion}` : ''}`
+            )
+          : h('span', { class: 'r2z-state', text: '将安装' });
+
       list.append(
         h(
           'div',
           { class: `r2z-row${mod.matched ? '' : ' is-missing'}` },
+          checkbox,
           buildR2zIcon(mod),
           h(
             'div',
             { class: 'r2z-info' },
-            h('div', { class: 'r2z-name', text: mod.matched ? mod.name : mod.packageName }),
+            h('div', {
+              class: 'r2z-name',
+              text: mod.matched ? mod.name : mod.packageName,
+              title: mod.packageName
+            }),
             h('div', { class: 'r2z-sub', text: subParts.join(' · ') })
           ),
-          mod.matched
-            ? null
-            : h(
-                'span',
-                { class: 'r2z-missing' },
-                icon('alert', 'icon-sm'),
-                '未找到'
-              )
+          stateEl
         )
       );
     }
@@ -5590,6 +8088,17 @@
       );
     }
 
+    const targetBanner = targetProfile
+      ? h(
+          'div',
+          { class: 'r2z-banner is-info' },
+          icon('info', 'icon-sm'),
+          h('span', {
+            text: `检测到同名配置「${targetProfile.name}」，本次导入会直接更新该配置；已安装 Mod 只有勾选更新时才会改动。`
+          })
+        )
+      : null;
+
     const warning = missing.length
       ? h(
           'div',
@@ -5601,11 +8110,60 @@
         )
       : null;
 
-    const importButton = h(
-      'button',
-      { type: 'button', class: 'btn primary' },
-      matched.length > 0 ? `导入（${matched.length} 个 Mod）` : '仅导入配置'
-    );
+    const summary = h('div', { class: 'r2z-summary' });
+    const selectAllButton = h('button', {
+      type: 'button',
+      class: 'ghost-inline',
+      onclick: () => {
+        for (const item of checkboxes) {
+          item.checkbox.checked = true;
+          selectedUpdates.add(item.key);
+        }
+        updateImportSummary();
+      }
+    }, '全选');
+    const selectNoneButton = h('button', {
+      type: 'button',
+      class: 'ghost-inline',
+      onclick: () => {
+        for (const item of checkboxes) {
+          item.checkbox.checked = false;
+          selectedUpdates.delete(item.key);
+        }
+        updateImportSummary();
+      }
+    }, '全不选');
+
+    const importButton = h('button', { type: 'button', class: 'btn primary' });
+
+    function updateImportSummary() {
+      const selectedUpdateCount = updatableMods.filter((mod) =>
+        selectedUpdates.has(String(mod.packageName || mod.name))
+      ).length;
+      const installCount = newCount + selectedUpdateCount;
+      const parts = [
+        `${data.mods.length} 个 Mod`,
+        newCount > 0 ? `新增 ${newCount} 个` : '',
+        updatableCount > 0 ? `可更新 ${updatableCount} 个` : '',
+        updatableCount > 0 ? `已选更新 ${selectedUpdateCount} 个` : ''
+      ].filter(Boolean);
+      summary.textContent = parts.join(' · ');
+      importButton.textContent =
+        installCount > 0 ? `导入（${installCount} 个 Mod）` : '仅导入配置';
+    }
+    updateImportSummary();
+
+    const toolbar =
+      updatableCount > 0
+        ? h(
+            'div',
+            { class: 'r2z-toolbar' },
+            h('span', { class: 'r2z-toolbar-label', text: '选择要更新的 Mod' }),
+            h('span', { class: 'spacer' }),
+            selectAllButton,
+            selectNoneButton
+          )
+        : null;
 
     const overlay = h(
       'div',
@@ -5618,13 +8176,18 @@
       h(
         'div',
         { class: 'modal r2z-modal' },
-        h('h2', { text: '导入配置' }),
+        h('h2', { text: targetProfile ? '导入并更新配置' : '导入配置' }),
         h('p', { class: 'r2z-profile-name', text: `配置名称：${data.profileName}` }),
-        h('div', {
-          class: 'r2z-summary',
-          text: `共 ${data.mods.length} 个 Mod，可安装 ${matched.length} 个`
+        h('p', {
+          class: 'import-source-hint',
+          text: data.exportedBy
+            ? `来自 ${data.exportedBy}`
+            : '来源未标记：r2modman / Thunderstore Mod Manager 不写来源信息，无法区分'
         }),
+        targetBanner,
         warning,
+        summary,
+        toolbar,
         list,
         h(
           'div',
@@ -5643,12 +8206,23 @@
 
     importButton.addEventListener('click', async () => {
       importButton.disabled = true;
-      importButton.textContent = '正在创建配置…';
+      importButton.textContent = '正在导入…';
+
+      // 新 Mod 始终导入；已安装 Mod 只导入用户勾选且有更高版本的更新
+      const mods = data.mods.filter((mod) => {
+        if (!mod.matched) return false;
+        if (!mod.installed) return true;
+        return (
+          compareVersions(mod.version, mod.installedVersion) > 0 &&
+          selectedUpdates.has(String(mod.packageName || mod.name))
+        );
+      });
 
       try {
         const result = await api.profiles.importProfile(state.gameSlug, data.path, {
           profileName: data.profileName,
-          mods: data.mods
+          targetProfileId: targetProfile ? targetProfile.id : null,
+          mods
         });
 
         close();
@@ -5662,11 +8236,9 @@
           onDownloadsUpdated();
           openDownloadUi(result.task.id);
         }
-
-        toast(`已导入配置「${result.profile.name}」`);
       } catch (error) {
         importButton.disabled = false;
-        importButton.textContent = matched.length > 0 ? `导入（${matched.length} 个 Mod）` : '仅导入配置';
+        updateImportSummary();
         alertModal('导入失败', errorText(error));
       }
     });
@@ -5708,7 +8280,7 @@
   }
 
   async function confirmDeleteProfile(profile) {
-    // 与主进程检查保持一致：还有任务在写这个配置时不能删
+    // 还有任务在写这个配置时不能删
     const active = state.downloads.some(
       (task) =>
         task.game === state.gameSlug &&
@@ -5751,7 +8323,6 @@
       }
 
       render();
-      toast('配置已删除');
     } catch (error) {
       toast(errorText(error), true);
     }
@@ -6061,8 +8632,13 @@
       steamPath: state.settings.steamPath || '',
       customLaunchPath: state.settings.customLaunchPath || '',
       customLaunchArgs: state.settings.customLaunchArgs || '',
+      includeSteamLaunchArgs: state.settings.includeSteamLaunchArgs === true,
+      steamLaunchArgsScope:
+        state.settings.steamLaunchArgsScope === 'profile' ? 'profile' : 'global',
       theme: state.settings.theme || 'system',
-      showDownloadDialog: state.settings.showDownloadDialog !== false
+      showDownloadDialog: state.settings.showDownloadDialog !== false,
+      autoToggleDependencies: state.settings.autoToggleDependencies !== false,
+      shortcutBadge: state.settings.shortcutBadge !== false
     };
 
     const steamInput = h('input', {
@@ -6103,7 +8679,6 @@
                 const path = await api.settings.detectSteamPath();
                 if (path) {
                   steamInput.value = normalizeDriveLetter(path);
-                  toast('已检测到 Steam');
                 } else {
                   toast('未检测到 Steam，请手动选择', true);
                 }
@@ -6173,11 +8748,89 @@
       h('div', { class: 'field-hint', text: '会使用该程序启动游戏，适合其他启动器或脚本。' })
     );
 
+    // Steam 启动参数范围：全局一个开关，或每个游戏配置独立开关
+    const steamArgsScopeGroup = h('div', { class: 'radio-group choices-row' });
+    for (const [value, label, description] of [
+      ['global', '全局生效', '所有游戏和配置共用同一个开关'],
+      ['profile', '按配置独立', '在各游戏配置的设置里单独开关，默认关闭']
+    ]) {
+      const radio = h('input', {
+        type: 'radio',
+        name: 'steam-args-scope',
+        value,
+        checked: draft.steamLaunchArgsScope === value
+      });
+      radio.addEventListener('change', () => {
+        if (!radio.checked) return;
+        draft.steamLaunchArgsScope = value;
+        updateSteamArgsVisibility();
+      });
+
+      steamArgsScopeGroup.append(
+        h(
+          'label',
+          { class: 'radio-row' },
+          radio,
+          h(
+            'span',
+            { class: 'radio-text' },
+            h('span', { class: 'radio-title', text: label }),
+            h('span', { class: 'radio-desc', text: description })
+          )
+        )
+      );
+    }
+
+    const steamArgsScopeLabel = h('div', { class: 'field-label', text: 'Steam 启动参数范围' });
+
+    // 仅 Steam 启动方式 + 全局范围时显示：开启后把 Steam 客户端里为游戏设置的启动选项一并附加
+    const includeSteamArgsToggle = h('input', {
+      type: 'checkbox',
+      'aria-label': '启动时包括 Steam 启动参数'
+    });
+    includeSteamArgsToggle.checked = draft.includeSteamLaunchArgs;
+    includeSteamArgsToggle.addEventListener('change', () => {
+      draft.includeSteamLaunchArgs = includeSteamArgsToggle.checked;
+    });
+
+    const includeSteamArgsRow = h(
+      'div',
+      { class: 'settings-toggle-row settings-launch-toggle' },
+      h(
+        'div',
+        { class: 'radio-text' },
+        h('span', { class: 'radio-title', text: '启动时包括 Steam 启动参数' }),
+        h('span', {
+          class: 'radio-desc',
+          text: '一并附加 Steam 客户端中为该游戏设置的启动选项'
+        })
+      ),
+      h(
+        'label',
+        { class: 'switch' },
+        includeSteamArgsToggle,
+        h('span', { class: 'switch-track' })
+      )
+    );
+
+    const updateSteamArgsVisibility = () => {
+      const isSteam = draft.launchMode === 'steam';
+      steamArgsScopeLabel.classList.toggle('is-hidden', !isSteam);
+      steamArgsScopeGroup.classList.toggle('is-hidden', !isSteam);
+      includeSteamArgsRow.classList.toggle(
+        'is-hidden',
+        !isSteam || draft.steamLaunchArgsScope !== 'global'
+      );
+    };
+
     const updateVisibility = (mode) => {
       steamFields.classList.toggle('is-hidden', mode !== 'steam');
       directHint.classList.toggle('is-hidden', mode !== 'direct');
       customFields.classList.toggle('is-hidden', mode !== 'custom');
+      updateSteamArgsVisibility();
     };
+
+    updateSteamArgsVisibility();
 
     const radioGroup = h('div', { class: 'radio-group choices-row' });
     const modeOptions = [
@@ -6282,6 +8935,59 @@
       );
     }
 
+    const dependencyToggle = h('input', {
+      type: 'checkbox',
+      'aria-label': '启用/禁用时自动处理依赖'
+    });
+    dependencyToggle.checked = draft.autoToggleDependencies;
+    dependencyToggle.addEventListener('change', () => {
+      draft.autoToggleDependencies = dependencyToggle.checked;
+    });
+
+    const dependencyRow = h(
+      'div',
+      { class: 'settings-toggle-row' },
+      h(
+        'div',
+        { class: 'radio-text' },
+        h('span', { class: 'radio-title', text: '启用/禁用时自动处理依赖' }),
+        h('span', {
+          class: 'radio-desc',
+          text: '启用时一并启用依赖，禁用时一并禁用依赖它的 Mod'
+        })
+      ),
+      h('label', { class: 'switch' }, dependencyToggle, h('span', { class: 'switch-track' }))
+    );
+
+    const shortcutBadgeToggle = h('input', {
+      type: 'checkbox',
+      'aria-label': '快捷方式显示管理器角标'
+    });
+    shortcutBadgeToggle.checked = draft.shortcutBadge;
+    shortcutBadgeToggle.addEventListener('change', () => {
+      draft.shortcutBadge = shortcutBadgeToggle.checked;
+    });
+
+    const shortcutBadgeRow = h(
+      'div',
+      { class: 'settings-toggle-row' },
+      h(
+        'div',
+        { class: 'radio-text' },
+        h('span', { class: 'radio-title', text: '快捷方式显示管理器小图标' }),
+        h('span', {
+          class: 'radio-desc',
+          text: '在游戏快捷方式图标的左下角叠加管理器标志，重新添加或覆盖快捷方式后生效'
+        })
+      ),
+      h(
+        'label',
+        { class: 'switch' },
+        shortcutBadgeToggle,
+        h('span', { class: 'switch-track' })
+      )
+    );
+
     const generalPanel = h(
       'div',
       { class: 'settings-tab-panel' },
@@ -6290,10 +8996,17 @@
       steamFields,
       directHint,
       customFields,
+      steamArgsScopeLabel,
+      steamArgsScopeGroup,
+      includeSteamArgsRow,
       h('div', { class: 'field-label', text: '外观' }),
       themeGroup,
       h('div', { class: 'field-label', text: '下载' }),
-      downloadGroup
+      downloadGroup,
+      h('div', { class: 'field-label', text: '模组' }),
+      dependencyRow,
+      h('div', { class: 'field-label', text: '快捷方式' }),
+      shortcutBadgeRow
     );
 
     const openAboutLink = (url) => {
@@ -6312,6 +9025,50 @@
         icon(iconName),
         label
       );
+
+    const updateStatus = h('span', {
+      class: 'about-update-status',
+      text: '检查是否有新版本'
+    });
+    const checkUpdateLabel = h('span', { text: '检查更新' });
+    const checkUpdateButton = h(
+      'button',
+      {
+        type: 'button',
+        class: 'btn small',
+        onclick: () => checkAppUpdate()
+      },
+      icon('refresh', 'icon-sm'),
+      checkUpdateLabel
+    );
+
+    async function checkAppUpdate() {
+      checkUpdateButton.disabled = true;
+      checkUpdateLabel.textContent = '检查中…';
+      updateStatus.className = 'about-update-status';
+      updateStatus.textContent = '正在连接 GitHub…';
+
+      try {
+        const info = await api.app.checkUpdate();
+        if (info && info.available) {
+          updateStatus.classList.add('is-available');
+          updateStatus.textContent = `发现新版本 v${info.latestVersion}`;
+          openAppUpdateModal(info);
+        } else if (info && info.reason === 'no-release') {
+          updateStatus.textContent = 'GitHub 暂无发布版本';
+        } else if (info) {
+          updateStatus.textContent = `已是最新版本（v${info.currentVersion}）`;
+        } else {
+          updateStatus.textContent = '已是最新版本';
+        }
+      } catch (error) {
+        updateStatus.classList.add('is-error');
+        updateStatus.textContent = `检查失败：${errorText(error)}`;
+      } finally {
+        checkUpdateButton.disabled = false;
+        checkUpdateLabel.textContent = '检查更新';
+      }
+    }
 
     const aboutPanel = h(
       'div',
@@ -6333,7 +9090,8 @@
             class: 'about-version',
             text: appVersion ? `v${appVersion}` : '版本未知'
           })
-        )
+        ),
+        h('div', { class: 'about-update' }, checkUpdateButton, updateStatus)
       ),
       h(
         'div',
@@ -6385,13 +9143,25 @@
           h(
             'span',
             { class: 'about-loader' },
-            icon('package', 'icon-sm'),
+            h('img', {
+              class: 'about-loader-icon',
+              src: 'assets/bepinex.svg',
+              alt: '',
+              'aria-hidden': 'true',
+              draggable: 'false'
+            }),
             h('span', { text: 'BepInEx' })
           ),
           h(
             'span',
             { class: 'about-loader' },
-            icon('package', 'icon-sm'),
+            h('img', {
+              class: 'about-loader-icon',
+              src: 'assets/melonloader.png',
+              alt: '',
+              'aria-hidden': 'true',
+              draggable: 'false'
+            }),
             h('span', { text: 'MelonLoader' })
           )
         )
@@ -6549,12 +9319,15 @@
               steamPath,
               customLaunchPath,
               customLaunchArgs,
+              includeSteamLaunchArgs: draft.includeSteamLaunchArgs,
+              steamLaunchArgsScope: draft.steamLaunchArgsScope,
               theme: draft.theme,
-              showDownloadDialog: draft.showDownloadDialog
+              showDownloadDialog: draft.showDownloadDialog,
+              autoToggleDependencies: draft.autoToggleDependencies,
+              shortcutBadge: draft.shortcutBadge
             });
             await previewTheme(state.settings.theme || 'system');
             finish(false);
-            toast('设置已保存');
             render();
           } catch (error) {
             toast(errorText(error), true);
@@ -6616,18 +9389,23 @@
     els.modalRoot.append(overlay);
     document.addEventListener('keydown', onKeyDown);
 
-    api.settings
-      .detectSteamPath()
-      .then((path) => {
-        if (!closed && path && !steamInput.value) steamInput.value = normalizeDriveLetter(path);
-      })
-      .catch(() => {});
+    // 已经配置过 Steam 路径就不必再探测：探测会异步调用 reg.exe，没必要时不做
+    if (!draft.steamPath) {
+      api.settings
+        .detectSteamPath()
+        .then((path) => {
+          if (!closed && path && !steamInput.value) steamInput.value = normalizeDriveLetter(path);
+        })
+        .catch(() => {});
+    }
   }
 
   /* ---------- Download & install UI ---------- */
 
-  const ACTIVE_DOWNLOAD_STATES = new Set(['queued', 'downloading', 'extracting']);
+  const ACTIVE_DOWNLOAD_STATES = new Set(['queued', 'downloading', 'extracting', 'paused']);
   const PENDING_STEP_STATES = new Set(['pending', 'downloading', 'extracting']);
+  // 可以暂停 / 继续的任务状态
+  const PAUSABLE_DOWNLOAD_STATES = new Set(['queued', 'downloading', 'extracting']);
 
   function downloadsForCurrentProfile() {
     if (!state.gameSlug || !state.profileId) return [];
@@ -6668,7 +9446,8 @@
       count += pending > 0 ? pending : 1;
     }
 
-    return count;
+    // 应用更新也作为一条任务显示在标题栏「下载」里（下载中 / 可安装 / 失败待重试）
+    return count + (appUpdateVisible() ? 1 : 0);
   }
 
   function updateDownloadsBadge() {
@@ -6685,18 +9464,20 @@
     const active = state.downloads.filter((task) =>
       ACTIVE_DOWNLOAD_STATES.has(task.status)
     );
+    const updateActive = updateState.status === 'downloading';
 
-    if (active.length === 0) {
+    if (active.length === 0 && !updateActive) {
       els.downloadsProgress.classList.add('is-hidden');
       if (els.downloadsButton) els.downloadsButton.title = '下载';
       return;
     }
 
-    const total = active.reduce(
-      (sum, task) => sum + Math.min(1, Math.max(0, task.progress || 0)),
-      0
-    );
-    const percent = Math.round((total / active.length) * 100);
+    const total =
+      active.reduce(
+        (sum, task) => sum + Math.min(1, Math.max(0, task.progress || 0)),
+        0
+      ) + (updateActive ? Math.min(1, Math.max(0, updateState.percent / 100)) : 0);
+    const percent = Math.round((total / (active.length + (updateActive ? 1 : 0))) * 100);
 
     els.downloadsProgress.classList.remove('is-hidden');
     els.downloadsProgressFill.style.width = `${percent}%`;
@@ -6729,6 +9510,7 @@
     updateDownloadsBadge();
     updateDownloadsTitleProgress();
     updateDownloadsNavProgress();
+    updateWorkspaceStatus();
     if (downloadsOverview) renderDownloadsOverview();
 
     const count = downloadsForCurrentProfile().length;
@@ -7091,158 +9873,6 @@
     return remotePackagesForGame().then((map) => map.get(target) || null);
   }
 
-  function openModDetail(mod) {
-    if (modDetail) modDetail.close();
-
-    const profile = profileById(state.profileId);
-    const dependents = (profile ? profile.mods : []).filter(
-      (item) =>
-        item.key !== mod.key &&
-        (item.dependencies || []).some(
-          (dependency) =>
-            dependencyPackageName(dependency).toLowerCase() === String(mod.key).toLowerCase()
-        )
-    );
-
-    const description = h('p', {
-      class: 'mod-detail-desc',
-      text: mod.description || '暂无描述'
-    });
-
-    if (!mod.description) {
-      lookupRemotePackage(mod).then((pkg) => {
-        if (!pkg || !pkg.description || !description.isConnected) return;
-        description.textContent = pkg.description;
-      });
-    }
-
-    const dependencies = (mod.dependencies || []).map((dependency) =>
-      dependencyPackageName(dependency)
-    );
-    const websiteUrl = modWebsiteUrl(mod);
-    const detailDeprecatedFlag = h('span', {
-      class: 'mod-flag is-hidden',
-      text: '已弃用'
-    });
-
-    lookupRemotePackage(mod).then((pkg) => {
-      if (pkg && pkg.deprecated && detailDeprecatedFlag.isConnected) {
-        detailDeprecatedFlag.classList.remove('is-hidden');
-      }
-    });
-
-    const sharedNote = h('p', { class: 'mod-detail-note is-hidden' });
-
-    const overlay = h(
-      'div',
-      {
-        class: 'modal-overlay',
-        onmousedown: (event) => {
-          if (event.target === overlay) close();
-        }
-      },
-      h(
-        'div',
-        { class: 'modal mod-detail' },
-        h(
-          'div',
-          { class: 'mod-detail-head' },
-          buildInstalledModIcon(mod, 'mod-detail-icon'),
-          h(
-            'div',
-            { class: 'mod-detail-heading' },
-            h(
-              'div',
-              { class: 'mod-detail-title-line' },
-              h('h2', { text: mod.name || '未命名 Mod' }),
-              mod.version
-                ? h('span', { class: 'mod-detail-version', text: `v${mod.version}` })
-                : null,
-              detailDeprecatedFlag
-            ),
-            h(
-              'div',
-              { class: 'mod-detail-meta' },
-              h('span', { text: mod.author || '未知作者' }),
-              h('span', { text: mod.enabled ? '已启用' : '已停用' }),
-              mod.key && mod.key !== mod.name
-                ? h('span', { class: 'mod-detail-key', text: mod.key })
-                : null
-            )
-          )
-        ),
-        h(
-          'div',
-          { class: 'mod-detail-section' },
-          h('div', { class: 'mod-detail-label', text: '描述' }),
-          description
-        ),
-        dependencies.length
-          ? h(
-              'div',
-              { class: 'mod-detail-section' },
-              h('div', { class: 'mod-detail-label', text: `依赖 ${dependencies.length} 个` }),
-              h('div', { class: 'mod-detail-deps', text: dependencies.join('、') })
-            )
-          : null,
-        dependents.length
-          ? h('p', {
-              class: 'mod-detail-note',
-              text: `以下 Mod 依赖它：${dependents.map((item) => item.name).join('、')}`
-            })
-          : null,
-        sharedNote,
-        h(
-          'div',
-          { class: 'modal-actions' },
-          websiteUrl
-            ? h(
-                'button',
-                {
-                  type: 'button',
-                  class: 'btn small',
-                  onclick: () => {
-                    api.app.openExternal(websiteUrl).catch((error) => toast(errorText(error), true));
-                  }
-                },
-                '打开 Thunderstore'
-              )
-            : null,
-          h(
-            'button',
-            {
-              type: 'button',
-              class: 'btn small danger',
-              onclick: () => uninstallMod(mod, dependents, close)
-            },
-            '卸载'
-          ),
-          h('button', { type: 'button', class: 'btn small primary', onclick: () => close() }, '关闭')
-        )
-      )
-    );
-
-    const onKeyDown = (event) => {
-      if (event.key === 'Escape') close();
-    };
-
-    function close() {
-      document.removeEventListener('keydown', onKeyDown);
-      overlay.remove();
-      if (modDetail && modDetail.overlay === overlay) modDetail = null;
-    }
-
-    els.modalRoot.append(overlay);
-    document.addEventListener('keydown', onKeyDown);
-    modDetail = { overlay, close };
-
-    sharedInfoFor(mod.key).then((info) => {
-      if (!info || !info.count || !sharedNote.isConnected) return;
-      sharedNote.textContent = `与 ${info.packages.join('、')} 共享 ${info.count} 个文件，卸载时会保留这些文件`;
-      sharedNote.classList.remove('is-hidden');
-    });
-  }
-
   // 查询某个 Mod 与其它 Mod 共享的文件（主进程按安装记录聚合）
   async function sharedInfoFor(modKey) {
     if (!modKey || !state.gameSlug || !state.profileId) return null;
@@ -7257,11 +9887,23 @@
     }
   }
 
-  async function uninstallMod(mod, dependents, close) {
+  async function startUninstall(mod) {
     if (isModBusy(mod.key)) {
       toast('该 Mod 正在下载或安装，请稍后再卸载', true);
       return;
     }
+
+    let plan = null;
+    try {
+      plan = await api.profiles.uninstallPlan(state.gameSlug, state.profileId, mod.key);
+    } catch (error) {
+      toast(errorText(error), true);
+      return;
+    }
+
+    const dependents = Array.isArray(plan && plan.dependents) ? plan.dependents : [];
+    const dependencies = Array.isArray(plan && plan.dependencies) ? plan.dependencies : [];
+    const selected = new Set();
 
     const message = dependents.length
       ? `确定卸载 ${mod.name}？文件会从当前配置中删除。依赖它的 Mod（${dependents
@@ -7275,31 +9917,130 @@
         ? ` 其中 ${shared.count} 个文件与（${shared.packages.join('、')}）共享，卸载时会保留。`
         : '';
 
-    const confirmed = await confirmModal({
-      title: '卸载 Mod',
-      message: message + sharedText,
-      confirmText: '卸载'
-    });
-    if (!confirmed) return;
+    const body = [h('p', { class: 'modal-text-block', text: message + sharedText })];
 
-    try {
-      const result = await api.profiles.uninstallMod(state.gameSlug, state.profileId, mod.key);
-      if (close) close();
-      if (state.configs.game === state.gameSlug && state.configs.profileId === state.profileId) {
-        state.configs = {
-          game: state.gameSlug,
-          profileId: state.profileId,
-          files: [],
-          loading: false,
-          loaded: false,
-          error: null
-        };
-      }
-      const configs = Number(result && result.configs) || 0;
-      toast(configs > 0 ? `已卸载 ${mod.name}，并删除 ${configs} 个配置文件` : `已卸载 ${mod.name}`);
-    } catch (error) {
-      toast(errorText(error), true);
+    if (dependencies.length > 0) {
+      const rows = dependencies.map((dependency) => {
+        const box = h('input', {
+          type: 'checkbox',
+          'aria-label': `一并卸载 ${dependency.name}`
+        });
+        box.checked = false;
+        box.disabled = !dependency.removable;
+        box.addEventListener('change', () => {
+          if (box.checked) selected.add(dependency.key);
+          else selected.delete(dependency.key);
+        });
+
+        return h(
+          'label',
+          { class: `uninstall-dep${dependency.removable ? '' : ' is-locked'}` },
+          box,
+          h(
+            'span',
+            { class: 'uninstall-dep-text' },
+            h('span', { class: 'uninstall-dep-name', text: dependency.name }),
+            h('span', {
+              class: 'uninstall-dep-meta',
+              text: dependency.removable
+                ? `v${dependency.version || '未知'}`
+                : `v${dependency.version || '未知'} · 仍被 ${dependency.requiredBy.join('、')} 使用`
+            })
+          )
+        );
+      });
+
+      body.push(
+        h(
+          'div',
+          { class: 'uninstall-deps' },
+          h('div', { class: 'mod-detail-label', text: `依赖 ${dependencies.length} 个` }),
+          h('p', {
+            class: 'uninstall-hint',
+            text: '勾选后一并卸载；仍被其它 Mod 使用的依赖会保留。'
+          }),
+          ...rows
+        )
+      );
     }
+
+    const uninstallButton = h(
+      'button',
+      { type: 'button', class: 'btn small danger', onclick: () => runUninstall() },
+      '卸载'
+    );
+
+    const overlay = h(
+      'div',
+      {
+        class: 'modal-overlay',
+        onmousedown: (event) => {
+          if (event.target === overlay) close();
+        }
+      },
+      h(
+        'div',
+        { class: 'modal uninstall-modal' },
+        h('h2', { text: '卸载 Mod' }),
+        ...body,
+        h(
+          'div',
+          { class: 'modal-actions' },
+          h('button', { type: 'button', class: 'btn small', onclick: () => close() }, '取消'),
+          uninstallButton
+        )
+      )
+    );
+
+    const syncButtonLabel = () => {
+      uninstallButton.textContent =
+        selected.size > 0 ? `卸载（含 ${selected.size} 个依赖）` : '卸载';
+    };
+    overlay.addEventListener('change', syncButtonLabel);
+
+    let running = false;
+
+    async function runUninstall() {
+      if (running) return;
+      running = true;
+      uninstallButton.disabled = true;
+
+      try {
+        await api.profiles.uninstallMods(state.gameSlug, state.profileId, [
+          mod.key,
+          ...selected
+        ]);
+        close();
+
+        if (state.configs.game === state.gameSlug && state.configs.profileId === state.profileId) {
+          state.configs = {
+            game: state.gameSlug,
+            profileId: state.profileId,
+            files: [],
+            loading: false,
+            loaded: false,
+            error: null
+          };
+        }
+      } catch (error) {
+        running = false;
+        uninstallButton.disabled = false;
+        toast(errorText(error), true);
+      }
+    }
+
+    const onKeyDown = (event) => {
+      if (event.key === 'Escape') close();
+    };
+
+    function close() {
+      document.removeEventListener('keydown', onKeyDown);
+      overlay.remove();
+    }
+
+    els.modalRoot.append(overlay);
+    document.addEventListener('keydown', onKeyDown);
+    overlay.querySelector('input')?.focus?.();
   }
 
   function openDownloadUi(taskId) {
@@ -7347,6 +10088,9 @@
     activeDownloadModal = null;
   }
 
+  // 下载弹窗的原地更新。
+  // 实现方法：标题、卡片、底部动作各自只创建一次，之后每次进度回调只改文字 / 进度条宽度；
+  // 旧实现每次回调都把整个 body replaceChildren，8 次/秒的重建会让进度条动画一直重置、GC 抖动。
   function updateDownloadModal() {
     if (!activeDownloadModal) return;
 
@@ -7361,28 +10105,92 @@
 
     activeDownloadModal.snapshot = task;
 
-    const action =
-      task.kind === 'local' ? '导入' : task.kind === 'import' ? '导入配置' : '下载';
-
+    const action = task.kind === 'install' ? '下载' : '导入';
     const scrolled = activeDownloadModal.body.scrollTop;
 
-    const nodes = [
-      h('h2', {
-        text:
-          task.status === 'done'
-            ? `${action}完成`
-            : task.status === 'error'
-              ? `${action}失败`
-              : `正在${action}`
-      }),
-      buildDownloadCard(task, { showActions: false })
-    ];
+    if (!activeDownloadModal.title) {
+      activeDownloadModal.title = h('h2');
+      activeDownloadModal.body.append(activeDownloadModal.title);
+    }
+    activeDownloadModal.title.textContent =
+      task.status === 'done'
+        ? `${action}完成`
+        : task.status === 'error'
+          ? `${action}失败`
+          : task.status === 'cancelled'
+            ? `已取消${action}`
+            : `正在${action}`;
 
-    if (task.status === 'error') {
-      nodes.push(h('div', { class: 'modal-actions' }, buildDownloadRetryButton(task)));
+    // 已取消：切换到单独的「已取消下载」窗口，不保留卡片和任何按钮，点空白处关闭
+    if (task.status === 'cancelled') {
+      if (activeDownloadModal.card) {
+        activeDownloadModal.card.remove();
+        activeDownloadModal.card = null;
+      }
+      if (activeDownloadModal.actions) {
+        activeDownloadModal.actions.remove();
+        activeDownloadModal.actions = null;
+        activeDownloadModal.actionKey = null;
+      }
+      if (!activeDownloadModal.cancelledNote) {
+        activeDownloadModal.cancelledNote = h(
+          'div',
+          { class: 'download-cancelled-note' },
+          h('p', { text: `本次${action}已取消，未下载完的文件已清理。` }),
+          h('span', { text: '点击空白处关闭。' })
+        );
+        activeDownloadModal.body.append(activeDownloadModal.cancelledNote);
+      }
+      return;
     }
 
-    activeDownloadModal.body.replaceChildren(...nodes);
+    if (activeDownloadModal.cancelledNote) {
+      activeDownloadModal.cancelledNote.remove();
+      activeDownloadModal.cancelledNote = null;
+    }
+
+    if (!activeDownloadModal.card) {
+      activeDownloadModal.card = buildDownloadCard(task, { showActions: false });
+      activeDownloadModal.body.append(activeDownloadModal.card);
+    } else {
+      const next = updateDownloadCard(activeDownloadModal.card, task, { showActions: false });
+      if (next && next !== activeDownloadModal.card) activeDownloadModal.card = next;
+    }
+
+    // 下载弹窗：进行中可暂停 / 继续 + 取消下载，失败可重试；取消后切换到已取消窗口
+    const actionKey =
+      task.status === 'error'
+        ? 'error'
+        : ACTIVE_DOWNLOAD_STATES.has(task.status)
+          ? `active:${task.status}`
+          : 'none';
+
+    if (actionKey !== 'none') {
+      if (!activeDownloadModal.actions) {
+        activeDownloadModal.actions = h('div', { class: 'modal-actions' });
+        activeDownloadModal.body.append(activeDownloadModal.actions);
+      }
+      if (activeDownloadModal.actionKey !== actionKey) {
+        activeDownloadModal.actionKey = actionKey;
+        const cancelLabel = action === '下载' ? '取消下载' : '取消导入';
+        const controls =
+          task.status === 'error'
+            ? [buildDownloadRetryButton(task)]
+            : [
+                task.status === 'paused'
+                  ? buildDownloadResumeButton(task)
+                  : PAUSABLE_DOWNLOAD_STATES.has(task.status)
+                    ? buildDownloadPauseButton(task)
+                    : null,
+                buildDownloadCancelButton(task, cancelLabel)
+              ];
+        activeDownloadModal.actions.replaceChildren(...controls.filter(Boolean));
+      }
+    } else if (activeDownloadModal.actions) {
+      activeDownloadModal.actions.remove();
+      activeDownloadModal.actions = null;
+      activeDownloadModal.actionKey = null;
+    }
 
     if (scrolled > 0) activeDownloadModal.body.scrollTop = scrolled;
 
@@ -7432,15 +10240,21 @@
     downloadsOverview = null;
   }
 
+  // 下载总览的原地更新。
+  // 实现方法：按「游戏分组 + 任务 id」判断结构是否变化——变化时才整体重建；
+  // 否则只对每张卡片调 updateDownloadCard 原地刷新进度，避免 8 次/秒重建整棵 DOM。
   function renderDownloadsOverview() {
     if (!downloadsOverview) return;
 
     const body = downloadsOverview.body;
     const scrollTop = body.scrollTop;
-    body.replaceChildren();
+    const cards = downloadsOverview.cards || (downloadsOverview.cards = new Map());
+    const hasAppUpdate = appUpdateVisible();
 
-    if (state.downloads.length === 0) {
-      body.append(
+    if (state.downloads.length === 0 && !hasAppUpdate) {
+      downloadsOverview.signature = '';
+      cards.clear();
+      body.replaceChildren(
         h(
           'div',
           { class: 'content-empty' },
@@ -7451,39 +10265,66 @@
       return;
     }
 
-    const groups = new Map();
-    for (const task of state.downloads) {
-      if (!groups.has(task.game)) groups.set(task.game, []);
-      groups.get(task.game).push(task);
-    }
+    const signature = [
+      hasAppUpdate ? `app:${appUpdateCardKey()}` : 'app:none',
+      ...state.downloads.map((task) => `${task.game}:${task.id}`)
+    ].join('|');
+    if (downloadsOverview.signature !== signature) {
+      downloadsOverview.signature = signature;
+      cards.clear();
+      body.replaceChildren();
 
-    for (const [slug, tasks] of groups) {
-      const game = findGame(slug);
-      const downloading = tasks.some((task) => ACTIVE_DOWNLOAD_STATES.has(task.status));
+      if (hasAppUpdate) body.append(buildAppUpdateGroup());
 
-      body.append(
-        h(
-          'div',
-          { class: 'overview-game' },
+      const groups = new Map();
+      for (const task of state.downloads) {
+        if (!groups.has(task.game)) groups.set(task.game, []);
+        groups.get(task.game).push(task);
+      }
+
+      for (const [slug, tasks] of groups) {
+        const game = findGame(slug);
+        const downloading = tasks.some((task) => ACTIVE_DOWNLOAD_STATES.has(task.status));
+        const groupCards = tasks.map((task) => {
+          const card = buildDownloadCard(task);
+          cards.set(task.id, card);
+          return card;
+        });
+
+        body.append(
           h(
             'div',
-            { class: 'overview-game-head' },
-            h('strong', { text: game ? game.name : slug }),
-            downloading ? h('span', { class: 'overview-game-state', text: '下载中' }) : null,
-            h('span', { class: 'spacer' }),
+            { class: 'overview-game' },
             h(
-              'button',
-              {
-                type: 'button',
-                class: 'ghost-inline',
-                onclick: () => openGameDownloads(slug, tasks[0].profileId)
-              },
-              '打开游戏'
-            )
-          ),
-          ...tasks.map((task) => buildDownloadCard(task))
-        )
-      );
+              'div',
+              { class: 'overview-game-head' },
+              h('strong', { text: game ? game.name : slug }),
+              downloading ? h('span', { class: 'overview-game-state', text: '下载中' }) : null,
+              h('span', { class: 'spacer' }),
+              h(
+                'button',
+                {
+                  type: 'button',
+                  class: 'ghost-inline',
+                  onclick: () => openGameDownloads(slug, tasks[0].profileId)
+                },
+                '打开界面'
+              )
+            ),
+            ...groupCards
+          )
+        );
+      }
+    } else {
+      const appCard = body.querySelector('.download-app-update');
+      if (appCard) updateAppUpdateCard(appCard);
+
+      for (const task of state.downloads) {
+        const card = cards.get(task.id);
+        if (!card) continue;
+        const next = updateDownloadCard(card, task);
+        if (next && next !== card) cards.set(task.id, next);
+      }
     }
 
     if (scrollTop > 0) body.scrollTop = scrollTop;
@@ -7634,7 +10475,8 @@
       els.modalRoot.append(overlay);
       document.addEventListener('keydown', onKeyDown);
       setTimeout(() => {
-        const button = overlay.querySelector('.btn.danger');
+        // 默认焦点放在「取消」上：确认框多用于删除 / 卸载，不能让回车直接执行危险操作
+        const button = overlay.querySelector('.btn:not(.danger)');
         if (button) button.focus();
       }, 30);
     });

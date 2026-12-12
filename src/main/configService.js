@@ -106,9 +106,17 @@ async function openConfig(game, profileId, relativePath) {
   return true;
 }
 
+// 在资源管理器中选中该 .cfg 文件
+function revealConfig(game, profileId, relativePath) {
+  const target = resolveConfig(game, profileId, relativePath);
+  shell.showItemInFolder(target);
+  return true;
+}
+
 module.exports = {
   listConfigs,
   readConfig,
   writeConfig,
-  openConfig
+  openConfig,
+  revealConfig
 };

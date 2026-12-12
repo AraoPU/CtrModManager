@@ -7,7 +7,7 @@ const { app } = require('electron');
 const SETTINGS_FILE = 'settings.json';
 const GAMES_CACHE_FILE = 'games-cache.json';
 const SEEN_GAMES_FILE = 'seen-games.json';
-// 新游戏徽章保留 3 天，和 r2modman 的 EcosystemGameStatus 一致
+// 新游戏徽章保留 3 天
 const NEW_GAME_WINDOW_MS = 3 * 24 * 60 * 60 * 1000;
 
 const DEFAULT_SETTINGS = {
@@ -15,6 +15,8 @@ const DEFAULT_SETTINGS = {
   defaultGame: null,
   activeProfiles: {},
   gamePaths: {},
+  gameRemarks: {},
+  recentGames: [],
   steamAppIds: {},
   launchArgs: {},
   modLaunchArgs: {},
@@ -23,9 +25,16 @@ const DEFAULT_SETTINGS = {
   steamPath: '',
   customLaunchPath: '',
   customLaunchArgs: '',
+  includeSteamLaunchArgs: false,
+  // Steam 启动参数开关的作用范围：global 全局一个开关 / profile 每个游戏配置独立
+  steamLaunchArgsScope: 'global',
+  // 按配置独立的开关：键为 `${game}::${profileId}`，只保存开启项
+  profileSteamLaunchArgs: {},
   gameView: 'icon',
   theme: 'system',
   showDownloadDialog: true,
+  autoToggleDependencies: true,
+  shortcutBadge: true,
   collapsedSections: []
 };
 
@@ -79,10 +88,13 @@ function normalizeSettings(raw) {
     favorites: [],
     activeProfiles: {},
     gamePaths: {},
+    gameRemarks: {},
+    recentGames: [],
     steamAppIds: {},
     launchArgs: {},
     modLaunchArgs: {},
     ignoredUpdates: {},
+    profileSteamLaunchArgs: {},
     collapsedSections: []
   };
 
@@ -111,6 +123,16 @@ function normalizeSettings(raw) {
       for (const [game, appId] of Object.entries(raw.steamAppIds)) {
         if (typeof appId === 'string' && appId) settings.steamAppIds[game] = appId;
       }
+    }
+    if (raw.gameRemarks && typeof raw.gameRemarks === 'object' && !Array.isArray(raw.gameRemarks)) {
+      for (const [game, remark] of Object.entries(raw.gameRemarks)) {
+        const text = typeof remark === 'string' ? remark.trim() : '';
+        if (text) settings.gameRemarks[game] = text;
+      }
+    }
+    if (Array.isArray(raw.recentGames)) {
+      // 最近打开的游戏，最新的排在最前
+      settings.recentGames = [...new Set(raw.recentGames.filter((item) => typeof item === 'string' && item))];
     }
     if (raw.launchArgs && typeof raw.launchArgs === 'object' && !Array.isArray(raw.launchArgs)) {
       for (const [game, args] of Object.entries(raw.launchArgs)) {
@@ -145,12 +167,33 @@ function normalizeSettings(raw) {
       settings.customLaunchPath = raw.customLaunchPath;
     }
     if (typeof raw.customLaunchArgs === 'string') settings.customLaunchArgs = raw.customLaunchArgs;
+    if (typeof raw.includeSteamLaunchArgs === 'boolean') {
+      settings.includeSteamLaunchArgs = raw.includeSteamLaunchArgs;
+    }
+    if (raw.steamLaunchArgsScope === 'global' || raw.steamLaunchArgsScope === 'profile') {
+      settings.steamLaunchArgsScope = raw.steamLaunchArgsScope;
+    }
+    if (
+      raw.profileSteamLaunchArgs &&
+      typeof raw.profileSteamLaunchArgs === 'object' &&
+      !Array.isArray(raw.profileSteamLaunchArgs)
+    ) {
+      for (const [key, value] of Object.entries(raw.profileSteamLaunchArgs)) {
+        if (value === true) settings.profileSteamLaunchArgs[key] = true;
+      }
+    }
     if (raw.gameView === 'cover' || raw.gameView === 'icon') settings.gameView = raw.gameView;
     if (raw.theme === 'light' || raw.theme === 'dark' || raw.theme === 'system') {
       settings.theme = raw.theme;
     }
     if (typeof raw.showDownloadDialog === 'boolean') {
       settings.showDownloadDialog = raw.showDownloadDialog;
+    }
+    if (typeof raw.autoToggleDependencies === 'boolean') {
+      settings.autoToggleDependencies = raw.autoToggleDependencies;
+    }
+    if (typeof raw.shortcutBadge === 'boolean') {
+      settings.shortcutBadge = raw.shortcutBadge;
     }
     if (Array.isArray(raw.collapsedSections)) {
       settings.collapsedSections = [
@@ -173,6 +216,8 @@ function updateSettings(patch) {
     defaultGame: current.defaultGame,
     activeProfiles: { ...current.activeProfiles },
     gamePaths: { ...current.gamePaths },
+    gameRemarks: { ...current.gameRemarks },
+    recentGames: [...(current.recentGames || [])],
     steamAppIds: { ...current.steamAppIds },
     launchArgs: { ...current.launchArgs },
     modLaunchArgs: { ...current.modLaunchArgs },
@@ -183,9 +228,14 @@ function updateSettings(patch) {
     steamPath: current.steamPath,
     customLaunchPath: current.customLaunchPath,
     customLaunchArgs: current.customLaunchArgs,
+    includeSteamLaunchArgs: current.includeSteamLaunchArgs === true,
+    steamLaunchArgsScope: current.steamLaunchArgsScope,
+    profileSteamLaunchArgs: { ...current.profileSteamLaunchArgs },
     gameView: current.gameView,
     theme: current.theme,
     showDownloadDialog: current.showDownloadDialog !== false,
+    autoToggleDependencies: current.autoToggleDependencies !== false,
+    shortcutBadge: current.shortcutBadge !== false,
     collapsedSections: [...(current.collapsedSections || [])]
   };
 
@@ -227,6 +277,20 @@ function updateSettings(patch) {
         next.steamAppIds[game] = appId;
       }
     }
+  }
+
+  if (patch.gameRemarks && typeof patch.gameRemarks === 'object' && !Array.isArray(patch.gameRemarks)) {
+    for (const [game, remark] of Object.entries(patch.gameRemarks)) {
+      const text = typeof remark === 'string' ? remark.trim() : '';
+      if (text) next.gameRemarks[game] = text;
+      else delete next.gameRemarks[game];
+    }
+  }
+
+  if (Array.isArray(patch.recentGames)) {
+    next.recentGames = [
+      ...new Set(patch.recentGames.filter((item) => typeof item === 'string' && item))
+    ].slice(0, 100);
   }
 
   if (patch.launchArgs && typeof patch.launchArgs === 'object' && !Array.isArray(patch.launchArgs)) {
@@ -278,12 +342,34 @@ function updateSettings(patch) {
     next.customLaunchPath = normalizePathCasing(patch.customLaunchPath);
   }
   if (typeof patch.customLaunchArgs === 'string') next.customLaunchArgs = patch.customLaunchArgs;
+  if (typeof patch.includeSteamLaunchArgs === 'boolean') {
+    next.includeSteamLaunchArgs = patch.includeSteamLaunchArgs;
+  }
+  if (patch.steamLaunchArgsScope === 'global' || patch.steamLaunchArgsScope === 'profile') {
+    next.steamLaunchArgsScope = patch.steamLaunchArgsScope;
+  }
+  if (
+    patch.profileSteamLaunchArgs &&
+    typeof patch.profileSteamLaunchArgs === 'object' &&
+    !Array.isArray(patch.profileSteamLaunchArgs)
+  ) {
+    for (const [key, value] of Object.entries(patch.profileSteamLaunchArgs)) {
+      if (value === true) next.profileSteamLaunchArgs[key] = true;
+      else delete next.profileSteamLaunchArgs[key];
+    }
+  }
   if (patch.gameView === 'cover' || patch.gameView === 'icon') next.gameView = patch.gameView;
   if (patch.theme === 'light' || patch.theme === 'dark' || patch.theme === 'system') {
     next.theme = patch.theme;
   }
   if (typeof patch.showDownloadDialog === 'boolean') {
     next.showDownloadDialog = patch.showDownloadDialog;
+  }
+  if (typeof patch.autoToggleDependencies === 'boolean') {
+    next.autoToggleDependencies = patch.autoToggleDependencies;
+  }
+  if (typeof patch.shortcutBadge === 'boolean') {
+    next.shortcutBadge = patch.shortcutBadge;
   }
 
   if (Array.isArray(patch.collapsedSections)) {

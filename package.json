@@ -1,7 +1,7 @@
 {
   "name": "ctr-mod-manager",
   "productName": "CtrModManager",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "A clean Thunderstore mod manager for desktop.",
   "author": "AraoPU2",
   "private": true,
@@ -21,15 +21,20 @@
     "start": "electron .",
     "pack": "electron-builder --dir",
     "dist": "electron-builder --win nsis",
-    "dist:portable": "electron-builder --win portable"
+    "dist:portable": "electron-builder --win portable",
+    "test": "node --test --test-concurrency=1 \"test/*.test.js\""
   },
   "devDependencies": {
+    "adm-zip": "^0.6.1",
     "electron": "^45.3.2",
-    "electron-builder": "^26.0.12"
+    "electron-builder": "^26.0.12",
+    "linkedom": "^0.18.15"
   },
   "dependencies": {
-    "adm-zip": "^0.6.1",
-    "js-yaml": "^5.5.0"
+    "electron-updater": "^6.8.11",
+    "js-yaml": "^5.5.0",
+    "yauzl": "^3.4.0",
+    "yazl": "^3.3.1"
   },
   "build": {
     "appId": "com.ctrmodmanager.app",
@@ -47,9 +52,15 @@
     "files": [
       "src/**/*",
       "build/icon.png",
+      "build/icon.ico",
       "package.json",
       "!**/*.map"
     ],
+    "publish": {
+      "provider": "github",
+      "owner": "AraoPU",
+      "repo": "CtrModManager"
+    },
     "win": {
       "icon": "build/icon.ico",
       "target": [

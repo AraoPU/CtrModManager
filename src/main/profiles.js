@@ -5,6 +5,7 @@ const path = require('node:path');
 const yaml = require('js-yaml');
 const { app } = require('electron');
 const loaders = require('./loaders');
+const { writeFileAtomic } = require('./fsAtomic');
 
 const GAME_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
@@ -97,15 +98,14 @@ function backupBrokenModsYml(file) {
   }
 }
 
+// mods.yml 原子写：先写唯一临时文件再 rename 覆盖。
+// 实现方法：yaml.dump 是 CPU 操作但写盘必须异步；真正的落盘交给 writeFileAtomic，
+// 它负责 rename 重试（Windows 上文件被杀毒软件短暂占用时会 EPERM）与临时文件清理。
 async function writeModsYml(dir, entries) {
   await fs.promises.mkdir(dir, { recursive: true });
-  const file = modsFile(dir);
-  const temp = `${file}.tmp`;
   const data = Array.isArray(entries) ? entries : [];
-  // yaml.dump 是 CPU 密集型操作，但写盘必须异步，避免阻塞主进程事件循环。
   const text = yaml.dump(data, { noRefs: true, lineWidth: -1 });
-  await fs.promises.writeFile(temp, text, 'utf8');
-  await fs.promises.rename(temp, file);
+  await writeFileAtomic(modsFile(dir), text);
 }
 
 function normalizeProfileName(value) {
@@ -245,7 +245,7 @@ async function createProfile(game, name) {
 
   const profileDir = path.join(dir, id);
   await fs.promises.mkdir(profileDir, { recursive: true });
-  await fs.promises.writeFile(profileFile(game, id), JSON.stringify(profile, null, 2), 'utf8');
+  await writeFileAtomic(profileFile(game, id), JSON.stringify(profile, null, 2));
   await writeModsYml(profileDir, []);
 
   return readProfile(game, id);
@@ -296,16 +296,17 @@ async function renameProfile(game, id, name) {
   };
 
   const file = profileFile(game, nextId);
-  const temp = `${file}.tmp`;
-  await fs.promises.writeFile(temp, JSON.stringify(data, null, 2), 'utf8');
-  await fs.promises.rename(temp, file);
+  await writeFileAtomic(file, JSON.stringify(data, null, 2));
 
   return readProfile(game, nextId);
 }
 
-function deleteProfile(game, id) {
+// 删除配置目录。
+// 实现方法：改用异步递归删除（rmSync 会在大配置上把主进程卡住几秒：窗口拖不动、下载暂停）。
+// maxRetries/retryDelay 让 Windows 上被杀毒软件短暂占用的文件有机会重试。
+async function deleteProfile(game, id) {
   const dir = getProfileDir(game, id);
-  fs.rmSync(dir, { recursive: true, force: true });
+  await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
 }
 
 module.exports = {

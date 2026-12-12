@@ -1,7 +1,11 @@
 :root {
-  --bg: #f4f4ef;
-  --surface: #fdfdfa;
-  --surface-2: #ecece6;
+  /* 半透明底色：窗口启用 Mica 时系统材质会从这些层后面透出来，
+     不支持 Mica 的环境由窗口自身底色垫住，观感基本一致 */
+  --bg: rgba(244, 244, 239, 0.9);
+  --surface: rgba(253, 253, 250, 0.92);
+  --surface-2: rgba(236, 236, 230, 0.9);
+  /* 标题栏、侧边栏、状态栏更透一些，让毛玻璃效果集中在这几处 */
+  --chrome: rgba(244, 244, 239, 0.78);
   --ink: #1c1c19;
   --ink-2: #42423c;
   --muted: #7d7d76;
@@ -18,9 +22,10 @@
 }
 
 html[data-theme="dark"] {
-  --bg: #1a1a18;
-  --surface: #222220;
-  --surface-2: #2c2c2a;
+  --bg: rgba(26, 26, 24, 0.9);
+  --surface: rgba(34, 34, 32, 0.9);
+  --surface-2: rgba(44, 44, 42, 0.9);
+  --chrome: rgba(26, 26, 24, 0.72);
   --ink: #d8d8d2;
   --ink-2: #bcbcb5;
   --muted: #908f88;
@@ -44,7 +49,9 @@ body {
 
 body {
   overflow: hidden;
-  background: var(--bg);
+  /* 不铺底色，交给标题栏 / 内容区 / 侧边栏各自绘制，
+     避免多层半透明叠加把 Mica 材质挡住 */
+  background: transparent;
   color: var(--ink);
   font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "PingFang SC",
     "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
@@ -91,7 +98,8 @@ input {
 
 ::-webkit-scrollbar-thumb {
   background: #d6d6d0;
-  border: 3px solid var(--bg);
+  background-clip: padding-box;
+  border: 3px solid transparent;
   border-radius: 999px;
 }
 
@@ -103,6 +111,21 @@ input {
   display: flex;
   flex-direction: column;
   height: 100vh;
+}
+
+/* 没有系统材质时（Windows 10 等）：整窗垫一层极淡光影，
+   标题栏 / 侧边栏再半透明叠在上面，形成静态磨砂层次。
+   遇到 Windows 11 会切到原生 Mica，这层自动失效。 */
+html:not([data-material="mica"]) #app {
+  background-image:
+    radial-gradient(75% 60% at 15% 0%, rgba(255, 255, 255, 0.85), rgba(255, 255, 255, 0) 70%),
+    radial-gradient(70% 60% at 100% 100%, rgba(90, 90, 80, 0.1), rgba(90, 90, 80, 0) 70%);
+}
+
+html[data-theme="dark"]:not([data-material="mica"]) #app {
+  background-image:
+    radial-gradient(75% 60% at 15% 0%, rgba(255, 255, 255, 0.08), rgba(255, 255, 255, 0) 70%),
+    radial-gradient(70% 60% at 100% 100%, rgba(0, 0, 0, 0.32), rgba(0, 0, 0, 0) 70%);
 }
 
 .is-hidden {
@@ -117,9 +140,18 @@ input {
   align-items: stretch;
   height: 46px;
   border-bottom: 1px solid var(--line);
-  background: var(--bg);
+  background: var(--chrome);
   -webkit-app-region: drag;
   user-select: none;
+}
+
+/* Windows 10 等无系统材质时，顶部加一条发丝高光模拟原生标题栏的边缘 */
+html:not([data-material="mica"]) .titlebar {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.45);
+}
+
+html[data-theme="dark"]:not([data-material="mica"]) .titlebar {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 .titlebar-left {
@@ -171,6 +203,11 @@ input {
   font-weight: 600;
   letter-spacing: 0.01em;
   flex: none;
+}
+
+/* 打开游戏标签后收起品牌名，把横向空间让给标签 */
+.titlebar.has-tabs .brand-name {
+  display: none;
 }
 
 .tab-strip {
@@ -271,6 +308,22 @@ input {
   -webkit-app-region: no-drag;
 }
 
+.app-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px 0 8px;
+  -webkit-app-region: no-drag;
+}
+
+.titlebar-divider {
+  align-self: center;
+  width: 1px;
+  height: 20px;
+  margin-right: 8px;
+  background: var(--line);
+}
+
 .win-btn {
   display: grid;
   place-items: center;
@@ -282,6 +335,38 @@ input {
   color: var(--ink-2);
   cursor: pointer;
   transition: background 0.12s ease, color 0.12s ease;
+}
+
+/* 应用操作按钮：比窗口控制按钮更小、圆角，与窗口控制区分开 */
+.app-action-btn {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+}
+
+/* 标题栏配置上传提示：上传不进下载列表，单独占一个入口 */
+.upload-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  min-width: 32px;
+  padding: 0 8px;
+}
+
+.upload-indicator .upload-label {
+  color: var(--ink-2);
+  font-size: 11px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.upload-indicator.is-done {
+  color: var(--ink);
+}
+
+.upload-indicator.is-error {
+  color: var(--danger);
 }
 
 .win-btn svg {
@@ -321,26 +406,60 @@ input {
   background: var(--bg);
 }
 
+/* 工作区把底色交给右侧内容列，侧边栏和状态栏才能直接透出系统材质 */
+.main:has(> .workspace-shell) {
+  background: transparent;
+}
+
+.workspace-content {
+  background: var(--bg);
+}
+
+/* 没有系统材质（Windows 10 等）时侧边栏保持比内容区略亮一点的半透明，
+   既保留层次，也能透出下面的光影 */
+html:not([data-material="mica"]) .sidebar.workspace-sidebar {
+  background: rgba(253, 253, 250, 0.8);
+}
+
+html[data-theme="dark"]:not([data-material="mica"]) .sidebar.workspace-sidebar {
+  background: rgba(38, 38, 36, 0.78);
+}
+
 .page {
   max-width: 1180px;
   margin: 0 auto;
   padding: 38px 44px 80px;
 }
 
-.page-enter {
-  transform-origin: 50% 0;
-  animation: page-open 0.22s cubic-bezier(0.2, 0, 0, 1);
+/* ---------- 页面切换：View Transitions（安卓式容器变换） ---------- */
+
+/* 点击的卡片放大成页面 / 页面缩回卡片 */
+::view-transition-group(page-hero) {
+  animation-duration: 0.32s;
+  animation-timing-function: cubic-bezier(0.2, 0, 0, 1);
 }
 
-@keyframes page-open {
-  from {
-    opacity: 0;
-    transform: scale(0.96);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
+/* 快照默认会被拉伸填满动画盒子；改成裁切，避免关闭时卡片被拉成整屏 */
+::view-transition-old(page-hero),
+::view-transition-new(page-hero) {
+  object-fit: cover;
+}
+
+/* 旧画面（卡片或旧页面）尽快让位，新画面随容器展开浮现 */
+::view-transition-old(page-hero) {
+  animation-duration: 0.16s;
+}
+
+::view-transition-new(page-hero) {
+  animation-duration: 0.32s;
+}
+
+::view-transition-old(root) {
+  animation-duration: 0.16s;
+}
+
+::view-transition-new(root) {
+  animation-duration: 0.26s;
 }
 
 .icon {
@@ -381,7 +500,8 @@ input {
   flex: none;
   margin-top: auto;
   border-top: 1px solid var(--line);
-  background: var(--bg);
+  background: var(--chrome);
+  backdrop-filter: blur(12px);
 }
 
 .home-statusbar-inner {
@@ -1048,7 +1168,7 @@ input {
   border-color: #2b2b2b;
 }
 
-/* 收藏 / 默认等开关类按钮的已选中态，与侧边栏 chip 保持一致 */
+/* 收藏 / 默认等开关类按钮的已选中态 */
 .btn.is-active {
   color: var(--active-fg);
   border-color: var(--active-bg);
@@ -1185,6 +1305,65 @@ input {
   font-weight: 650;
   letter-spacing: -0.03em;
   line-height: 1.14;
+}
+
+.game-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.game-title-row h1 {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 游戏名旁边的备注笔 */
+.game-remark-btn {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted-2);
+  cursor: pointer;
+  opacity: 0.55;
+  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+
+.game-remark-btn:hover,
+.game-remark-btn:focus-visible {
+  opacity: 1;
+  color: var(--ink);
+  background: var(--surface-2);
+}
+
+.game-title-input {
+  width: min(420px, 60vw);
+  padding: 2px 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  font-family: inherit;
+  font-size: 29px;
+  font-weight: 650;
+  letter-spacing: -0.03em;
+  line-height: 1.14;
+  outline: none;
+}
+
+.game-title-input:focus {
+  border-color: var(--ink);
 }
 
 .game-head-meta {
@@ -1344,33 +1523,6 @@ input {
   right: 38px;
 }
 
-.profile-card.is-new {
-  align-items: center;
-  justify-content: center;
-  gap: 9px;
-  border-style: dashed;
-  border-color: var(--line-strong);
-  background: transparent;
-  color: var(--muted);
-  font-size: 12.5px;
-}
-
-.profile-card.is-new:hover {
-  border-color: var(--ink);
-  background: var(--surface);
-  color: var(--ink);
-}
-
-.new-plus {
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border: 1px solid var(--line-strong);
-  border-radius: 50%;
-  color: inherit;
-}
-
 .gate-empty {
   padding: 48px 24px;
   text-align: center;
@@ -1403,8 +1555,62 @@ input {
   position: relative;
   display: grid;
   grid-template-columns: 258px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr) auto;
   height: calc(100vh - 46px);
   min-height: 0;
+}
+
+/* 底部状态栏：只显示正在进行的任务，全部靠左排列 */
+.workspace-statusbar {
+  grid-column: 1 / -1;
+  grid-row: 2;
+  display: flex;
+  align-items: center;
+  gap: 22px;
+  min-height: 30px;
+  padding: 4px 16px;
+  border-top: 1px solid var(--line);
+  background: var(--chrome);
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.workspace-status-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.workspace-status-label {
+  flex: none;
+  color: var(--muted-2);
+  letter-spacing: 0.02em;
+}
+
+.workspace-status-text {
+  flex: none;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.workspace-status-track {
+  flex: none;
+  width: 96px;
+  height: 3px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.workspace-status-fill {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: 999px;
+  background: var(--ink);
+  transition: width 0.2s ease;
 }
 
 .sidebar.workspace-sidebar {
@@ -1417,7 +1623,7 @@ input {
   border: 0;
   border-right: 1px solid var(--line);
   border-radius: 0;
-  background: var(--surface);
+  background: var(--chrome);
   overflow-y: auto;
 }
 
@@ -1447,6 +1653,82 @@ input {
   overflow: hidden;
 }
 
+/* ---------- Workspace page scaffold ---------- */
+
+.workspace-content > .content-panel.page-panel {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  padding: 0;
+  overflow: hidden;
+}
+
+/* 页头高度固定：有刷新按钮的页面内容行是 30px，没有的只有标题 24px，
+   统一留出 30px 高度，所有页面的大标题才能落在同一条水平线上 */
+.page-panel > .content-head {
+  flex: none;
+  min-height: 64px; /* 22 + 30 + 12 */
+  margin-bottom: 0;
+  padding: 22px 28px 12px;
+}
+
+.page-context {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.page-panel .page-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  margin-bottom: 0;
+  padding: 0 28px 12px;
+}
+
+.page-panel .page-toolbar .browser-search {
+  flex: 1;
+  width: auto;
+}
+
+.page-body {
+  flex: 1;
+  min-height: 0;
+  padding: 0 28px 28px;
+  overflow-y: auto;
+}
+
+.page-footer {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+  padding: 8px 28px;
+  border-top: 1px solid var(--line);
+}
+
+.page-footer-total {
+  font-size: 11.5px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.page-footer .pager {
+  margin: 0 0 0 auto;
+  padding: 0;
+  border-top: 0;
+  min-height: 0;
+  justify-content: flex-end;
+}
+
+.page-footer .pager-btn {
+  min-width: 28px;
+  height: 28px;
+  padding: 0 6px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+
 .sidebar-game {
   display: flex;
   align-items: center;
@@ -1469,6 +1751,57 @@ input {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+/* 侧边栏游戏名 + 备注编辑入口 */
+.sidebar-game-name-row {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.sidebar-game-name-row .sidebar-game-name {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.sidebar-remark-btn {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted-2);
+  cursor: pointer;
+  opacity: 0.6;
+  transition: opacity 0.12s ease, color 0.12s ease, background 0.12s ease;
+}
+
+.sidebar-remark-btn:hover,
+.sidebar-remark-btn:focus-visible {
+  opacity: 1;
+  color: var(--ink);
+  background: var(--surface-2);
+}
+
+.sidebar-remark-btn .icon svg {
+  width: 12px;
+  height: 12px;
+}
+
+/* 侧边栏里的备注输入框：字号跟随侧边栏，而不是游戏页的大标题 */
+.game-title-input.is-sidebar {
+  width: 100%;
+  padding: 1px 6px;
+  font-size: 13.5px;
+  font-weight: 650;
+  letter-spacing: 0;
+  line-height: 1.3;
 }
 
 .sidebar-game-meta {
@@ -1556,6 +1889,26 @@ input {
 .workspace-sidebar .sidebar-footer {
   margin-top: auto;
   padding-top: 12px;
+  border-top: 1px solid var(--line);
+}
+
+.workspace-sidebar .sidebar-launch-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.workspace-sidebar .sidebar-launch-card .sidebar-profile,
+.workspace-sidebar .sidebar-launch-card .sidebar-launch {
+  padding: 0;
+  border: 0;
+}
+
+.workspace-sidebar .sidebar-launch-card .sidebar-launch {
+  padding-top: 10px;
   border-top: 1px solid var(--line);
 }
 
@@ -1888,7 +2241,7 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   overflow-y: auto;
   display: flex;
   flex-direction: column;
-  padding-right: 4px;
+  padding: 0 28px 24px;
 }
 
 .browser-state {
@@ -2179,6 +2532,59 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   color: var(--muted);
 }
 
+.installed-desc {
+  overflow: hidden;
+  margin-top: 6px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--muted);
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.installed-desc.is-empty {
+  display: none;
+}
+
+.installed-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  flex: none;
+  min-width: 150px;
+}
+
+.installed-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.installed-action:hover {
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.installed-action.danger:hover {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
+.installed-action .icon svg {
+  width: 15px;
+  height: 15px;
+}
+
 .installed-mod.is-disabled .installed-main {
   opacity: 0.55;
 }
@@ -2213,6 +2619,215 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
 .installed-mod.is-clickable:focus-visible {
   outline: 2px solid var(--ink);
   outline-offset: 1px;
+}
+
+.modal.installed-detail-modal {
+  display: flex;
+  flex-direction: column;
+  max-width: 620px;
+  max-height: 86vh;
+}
+
+.installed-detail-head {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex: none;
+}
+
+.installed-detail-icon {
+  width: 56px;
+  height: 56px;
+  border-radius: 12px;
+}
+
+.installed-detail-icon .mod-icon-fallback {
+  font-size: 20px;
+}
+
+.installed-detail-title {
+  flex: 1;
+  min-width: 0;
+}
+
+.installed-detail-name-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.installed-detail-name-line h2 {
+  margin: 0;
+}
+
+.installed-detail-state {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.installed-detail-state.is-enabled {
+  color: var(--ink-2);
+}
+
+.installed-detail-sub {
+  margin-top: 5px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.installed-detail-body {
+  flex: 1;
+  min-height: 0;
+  margin-top: 18px;
+  padding-right: 4px;
+  overflow-y: auto;
+}
+
+.installed-detail-section {
+  margin-top: 18px;
+}
+
+.installed-detail-section:first-child {
+  margin-top: 0;
+}
+
+.installed-detail-desc {
+  margin-top: 8px;
+  font-size: 12.5px;
+  line-height: 1.7;
+  color: var(--ink-2);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.installed-detail-desc.is-loading {
+  color: var(--muted);
+}
+
+.installed-detail-empty {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.installed-deps {
+  margin-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.installed-dep-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 11px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+.installed-dep-row:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.installed-dep-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+  flex: none;
+}
+
+.installed-dep-icon .mod-icon-fallback {
+  font-size: 13px;
+}
+
+.installed-dep-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.installed-dep-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.installed-dep-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.installed-dep-needed {
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+  font-size: 10.5px;
+  color: var(--muted);
+}
+
+.installed-dep-desc {
+  margin-top: 4px;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+
+.installed-dep-status {
+  flex: none;
+  margin-top: 1px;
+  font-size: 10.5px;
+  white-space: nowrap;
+}
+
+.installed-dep-status.is-danger {
+  color: var(--danger);
+}
+
+.installed-dep-status.is-muted {
+  color: var(--muted);
+}
+
+/* 依赖行右侧的「在 Thunderstore 打开」图标按钮 */
+.installed-dep-open {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  margin-top: -3px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  cursor: pointer;
+  transition: color 0.15s ease, background 0.15s ease, border-color 0.15s ease;
+}
+
+.installed-dep-open:hover {
+  border-color: var(--line);
+  background: var(--surface-2);
+  color: var(--ink);
+}
+
+.installed-dep-open:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 1px;
+}
+
+.installed-dep-open .icon {
+  display: flex;
+}
+
+.installed-detail-modal .modal-actions {
+  flex: none;
 }
 
 .mod-warning {
@@ -2259,6 +2874,89 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
 .mod-update-btn .icon svg {
   width: 13px;
   height: 13px;
+}
+
+.mod-deps-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid rgba(180, 35, 24, 0.35);
+  border-radius: 8px;
+  background: transparent;
+  color: var(--danger);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.12s ease, border-color 0.12s ease;
+}
+
+.mod-deps-btn:hover {
+  border-color: var(--danger);
+  background: rgba(180, 35, 24, 0.08);
+}
+
+.mod-deps-btn .icon svg {
+  width: 13px;
+  height: 13px;
+}
+
+.modal.missing-deps-modal {
+  display: flex;
+  flex-direction: column;
+  max-width: 520px;
+  max-height: 84vh;
+}
+
+.missing-deps-hint {
+  margin-top: 8px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.missing-deps-list {
+  flex: 1;
+  min-height: 80px;
+  margin-top: 14px;
+  overflow-y: auto;
+  border-top: 1px solid var(--line);
+}
+
+.missing-dep-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 2px;
+  border-bottom: 1px solid var(--line);
+}
+
+.missing-dep-row:last-child {
+  border-bottom: 0;
+}
+
+.missing-dep-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.missing-dep-name {
+  font-size: 12.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.missing-dep-version {
+  margin-top: 3px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.missing-dep-state {
+  flex: none;
+  font-size: 10.5px;
+  color: var(--danger);
 }
 
 .update-banner {
@@ -2351,13 +3049,6 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   padding: 9px 2px;
   border-bottom: 1px solid var(--line);
   cursor: pointer;
-}
-
-.conflict-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  justify-content: flex-end;
 }
 
 .update-row:last-child {
@@ -2679,6 +3370,12 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   transition: transform 0.15s ease;
 }
 
+/* 异步回填开关初始状态时关闭过渡，避免页面打开瞬间开关从关滑到开 */
+.switch.is-settling .switch-track,
+.switch.is-settling .switch-track::after {
+  transition: none;
+}
+
 .switch input:checked + .switch-track {
   background: var(--ink);
 }
@@ -2710,7 +3407,7 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
 .download-list {
   flex: 1;
   min-height: 0;
-  padding-right: 4px;
+  padding: 0 24px 24px 28px;
   overflow-y: auto;
 }
 
@@ -2803,18 +3500,34 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
 }
 
 .download-step-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   color: var(--ink-2);
 }
 
 .download-step-version {
+  flex: none;
   font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
   font-size: 10.5px;
   color: var(--muted);
 }
 
 .download-step-status {
+  flex: none;
   margin-left: auto;
+  white-space: nowrap;
   color: var(--muted);
+}
+
+.download-step-percent {
+  flex: none;
+  min-width: 30px;
+  color: var(--ink-2);
+  font-variant-numeric: tabular-nums;
+  text-align: right;
 }
 
 .download-step.has-error .download-step-status,
@@ -3063,6 +3776,11 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   pointer-events: none;
 }
 
+.app-action-btn .win-badge {
+  top: -2px;
+  right: -2px;
+}
+
 /* 标题栏下载按钮下方的综合进度条 */
 .win-progress {
   position: absolute;
@@ -3075,6 +3793,11 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   background: rgba(128, 128, 128, 0.32);
   overflow: hidden;
   pointer-events: none;
+}
+
+.app-action-btn .win-progress {
+  bottom: 4px;
+  width: 18px;
 }
 
 .win-progress-fill {
@@ -3143,6 +3866,27 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   border-bottom: 0;
 }
 
+.download-cancelled-note {
+  margin-top: 14px;
+  padding: 16px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+}
+
+.download-cancelled-note p {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--ink-2);
+}
+
+.download-cancelled-note span {
+  display: block;
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
 .download-modal .modal-actions {
   margin-top: 18px;
 }
@@ -3153,9 +3897,24 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   min-height: 340px;
 }
 
-.settings-list {
+.settings-groups {
   display: flex;
   flex-direction: column;
+  gap: 14px;
+}
+
+.settings-group {
+  padding: 0 16px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--surface);
+}
+
+.settings-group-title {
+  padding: 12px 0 4px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ink);
 }
 
 .settings-row {
@@ -3163,7 +3922,7 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   align-items: center;
   gap: 16px;
   flex-wrap: wrap;
-  padding: 16px 2px;
+  padding: 12px 0;
   border-bottom: 1px solid var(--line);
 }
 
@@ -3177,17 +3936,16 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
 }
 
 .settings-label {
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--muted);
+  letter-spacing: 0;
+  color: var(--ink);
 }
 
 .settings-value {
-  margin-top: 6px;
-  font-size: 12.5px;
-  color: var(--ink-2);
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
   word-break: break-all;
 }
 
@@ -3315,6 +4073,10 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   margin-top: 0;
 }
 
+.settings-launch-toggle {
+  margin-top: 14px;
+}
+
 .settings-modal-footer {
   display: flex;
   justify-content: flex-end;
@@ -3370,6 +4132,240 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
 
 .about-version {
   font-size: 12px;
+  color: var(--muted);
+}
+
+.about-update {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.about-update-status {
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.about-update-status.is-available {
+  color: var(--ink-2);
+  font-weight: 600;
+}
+
+.about-update-status.is-error {
+  color: var(--danger);
+}
+
+.modal.app-update-modal {
+  max-width: 520px;
+}
+
+.modal.desktop-shortcut-modal {
+  max-width: 460px;
+}
+
+.desktop-shortcut-desc {
+  margin-top: 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.desktop-shortcut-modal .field-label {
+  margin-top: 16px;
+}
+
+.desktop-shortcut-hint {
+  margin-top: 14px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+/* 覆盖 .modal label / .modal input 的通用表单样式 */
+.desktop-shortcut-modal .radio-row {
+  display: flex;
+  align-items: flex-start;
+  margin-bottom: 0;
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--ink);
+}
+
+.desktop-shortcut-modal .radio-row input[type="radio"] {
+  width: 16px;
+  height: 16px;
+  margin: 2px 0 0;
+  padding: 0;
+  flex: none;
+  accent-color: var(--ink);
+}
+
+.app-update-versions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.app-update-latest {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.app-update-date {
+  margin-top: 6px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.app-update-notes {
+  max-height: 260px;
+  margin-top: 14px;
+  padding: 12px;
+  overflow-y: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface-2);
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.65;
+  word-break: break-word;
+}
+
+.modal .app-update-notes > :first-child {
+  margin-top: 0;
+}
+
+.modal .app-update-notes > :last-child {
+  margin-bottom: 0;
+}
+
+.modal .app-update-notes h1,
+.modal .app-update-notes h2,
+.modal .app-update-notes h3,
+.modal .app-update-notes h4 {
+  margin: 14px 0 6px;
+  color: var(--ink);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.4;
+}
+
+.modal .app-update-notes h1 {
+  font-size: 15px;
+}
+
+.modal .app-update-notes h2 {
+  font-size: 14px;
+}
+
+.modal .app-update-notes p {
+  margin: 6px 0;
+  color: var(--ink-2);
+  font-size: 11.5px;
+  line-height: 1.65;
+}
+
+.modal .app-update-notes ul,
+.modal .app-update-notes ol {
+  margin: 6px 0;
+  padding-left: 20px;
+}
+
+.modal .app-update-notes li {
+  margin: 3px 0;
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+.app-update-notes a {
+  color: inherit;
+  text-decoration: underline;
+}
+
+.app-update-notes strong {
+  color: var(--ink);
+  font-weight: 650;
+}
+
+.app-update-notes code {
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: var(--surface);
+  font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
+  font-size: 0.95em;
+}
+
+.modal .app-update-notes pre {
+  margin: 8px 0;
+  padding: 10px;
+  overflow-x: auto;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+}
+
+.modal .app-update-notes pre code {
+  padding: 0;
+  background: none;
+  font-size: 11px;
+  line-height: 1.55;
+}
+
+.modal .app-update-notes blockquote {
+  margin: 8px 0;
+  padding: 2px 10px;
+  border-left: 3px solid var(--line-strong);
+  color: var(--muted);
+}
+
+.modal .app-update-notes hr {
+  margin: 12px 0;
+  border: 0;
+  border-top: 1px solid var(--line);
+}
+
+.app-update-hint {
+  margin-top: 12px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.app-update-hint.is-error {
+  color: var(--danger);
+}
+
+.app-update-progress {
+  margin-top: 12px;
+}
+
+.app-update-progress-bar {
+  height: 6px;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+
+.app-update-progress-fill {
+  width: 0;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--ink);
+  transition: width 0.2s ease;
+}
+
+.app-update-progress-meta {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: 6px;
+  font-size: 11px;
   color: var(--muted);
 }
 
@@ -3432,6 +4428,14 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   background: var(--surface);
   color: var(--ink-2);
   font-size: 11.5px;
+}
+
+.about-loader-icon {
+  display: block;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  object-fit: contain;
 }
 
 .about-extra {
@@ -3667,6 +4671,37 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   accent-color: var(--ink);
 }
 
+.settings-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.settings-toggle-row .radio-text {
+  flex: 1;
+  min-width: 0;
+}
+
+.global-settings-modal .settings-toggle-row .switch {
+  display: inline-flex;
+  margin: 0;
+}
+
+.global-settings-modal .settings-toggle-row .switch input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
 .settings-fields {
   display: flex;
   flex-direction: column;
@@ -3762,6 +4797,25 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   max-width: 480px;
 }
 
+.launch-options-modal {
+  max-width: 520px;
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+
+.launch-options-modal .launch-options-label {
+  margin-top: 20px;
+  margin-bottom: 8px;
+}
+
+.launch-options-modal .launch-args-input {
+  margin-top: 0;
+}
+
+.launch-options-modal .launch-args-hint {
+  margin-top: 8px;
+}
+
 .launch-args-hint {
   margin-top: 10px;
 }
@@ -3790,32 +4844,11 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   border-color: var(--ink);
 }
 
-.launch-args-preloader {
-  margin-top: 10px;
-  font-size: 11.5px;
-  color: var(--muted);
-}
-
-.launch-args-preloader-label {
-  display: block;
-  margin-bottom: 4px;
-}
-
-.launch-args-preloader-path {
-  display: block;
-  padding: 7px 10px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
+.launch-args-input[readonly] {
   background: var(--surface-2);
   color: var(--ink-2);
-  font-family: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", monospace;
-  font-size: 11.5px;
-  line-height: 1.5;
-  word-break: break-all;
-}
-
-.launch-args-preloader-path.is-empty {
-  color: var(--muted);
+  cursor: default;
+  resize: none;
 }
 
 /* ---------- Config files ---------- */
@@ -3889,6 +4922,16 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   margin-top: 0;
   padding: 10px 28px 18px;
   overflow-x: hidden;
+}
+
+.config-editor-toolbar {
+  flex: none;
+  margin: 0;
+  padding: 12px 28px 0;
+}
+
+.config-editor-toolbar .browser-search {
+  width: 100%;
 }
 
 .config-editor-footer {
@@ -3985,10 +5028,25 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
 }
 
 .config-entry-control input[type="text"],
-.config-entry-control input[type="number"] {
+.config-entry-control input[type="number"],
+.config-entry-control select {
   width: 100%;
   height: 34px;
   font-size: 12px;
+}
+
+.config-entry-control select {
+  padding: 0 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.config-entry-control select:focus {
+  outline: none;
+  border-color: var(--ink);
 }
 
 .config-entry-control input[type="color"] {
@@ -4118,6 +5176,7 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   place-items: center;
   padding: 24px;
   background: rgba(16, 16, 16, 0.32);
+  backdrop-filter: blur(10px) saturate(1.04);
   animation: fade 0.15s ease-out;
 }
 
@@ -4178,6 +5237,102 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
 .modal input:focus {
   outline: none;
   border-color: var(--ink);
+}
+
+/* ---------- 导入配置：选择来源 ---------- */
+
+.import-source-modal {
+  max-width: 460px;
+}
+
+.import-source-desc {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.import-source-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 22px;
+  font-size: 11px;
+  color: var(--muted-2);
+}
+
+.import-source-divider::before,
+.import-source-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--line);
+}
+
+.import-source-hint {
+  margin-top: 8px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.import-source-hint.is-error {
+  color: var(--danger);
+}
+
+/* 分享码上传进度 */
+.upload-progress {
+  height: 6px;
+  margin-top: 12px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--line);
+}
+
+.upload-progress-fill {
+  display: block;
+  width: 0;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ink-2);
+  opacity: 0.75;
+  transition: width 0.15s linear;
+}
+
+.upload-progress-meta {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+  color: var(--muted);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 上传目标：明确是哪个游戏、哪个配置，并提供直接打开入口 */
+.upload-target {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+}
+
+.upload-target-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--ink-2);
+  font-size: 12px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.upload-target .ghost-inline {
+  flex: none;
 }
 
 .modal-actions {
@@ -4292,6 +5447,68 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   color: var(--ink-2);
 }
 
+.uninstall-modal {
+  max-width: 480px;
+}
+
+.uninstall-deps {
+  margin-top: 16px;
+}
+
+.uninstall-hint {
+  margin: 0 0 2px;
+  font-size: 11.5px;
+  line-height: 1.6;
+  color: var(--muted);
+}
+
+.uninstall-modal .uninstall-dep {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  font-size: 12.5px;
+  font-weight: 400;
+  letter-spacing: 0;
+  text-transform: none;
+  color: var(--ink);
+  cursor: pointer;
+}
+
+.uninstall-modal .uninstall-dep.is-locked {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.uninstall-modal .uninstall-dep input[type="checkbox"] {
+  flex: none;
+  width: 15px;
+  height: 15px;
+  margin: 2px 0 0;
+  padding: 0;
+  accent-color: var(--ink);
+}
+
+.uninstall-dep-text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.uninstall-dep-name {
+  font-weight: 600;
+}
+
+.uninstall-dep-meta {
+  font-size: 11px;
+  color: var(--muted);
+  word-break: break-word;
+}
+
 .modal-text-block {
   white-space: pre-line;
 }
@@ -4403,10 +5620,33 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   margin-top: 1px;
 }
 
+.r2z-banner.is-info {
+  border-color: var(--line);
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+
+.r2z-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.r2z-toolbar-label {
+  flex: none;
+}
+
+.r2z-toolbar .spacer {
+  flex: 1;
+}
+
 .r2z-list {
   flex: 1;
   min-height: 0;
-  margin-top: 12px;
+  margin-top: 8px;
   padding-right: 4px;
   overflow-y: auto;
   border-top: 1px solid var(--line);
@@ -4418,6 +5658,45 @@ html[data-theme="dark"] .nav-item.is-active .nav-progress {
   gap: 10px;
   padding: 9px 0;
   border-bottom: 1px solid var(--line);
+}
+
+/* 需要压过 .modal input 的 width:100% / height:40px，否则复选框会占满整行 */
+.r2z-modal input.r2z-check {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  accent-color: var(--ink);
+  cursor: pointer;
+}
+
+.r2z-check-spacer {
+  flex: none;
+  width: 16px;
+}
+
+.r2z-state {
+  flex: none;
+  max-width: 150px;
+  font-size: 10.5px;
+  color: var(--muted);
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.r2z-state.is-installed {
+  color: var(--ink-2);
+}
+
+.r2z-state.is-update {
+  color: #8a6100;
+  font-weight: 600;
 }
 
 .r2z-row:last-child {
@@ -4671,6 +5950,16 @@ html[data-theme="dark"] .mod-update-version.is-new .mod-update-version-value {
 
 html[data-theme="dark"] .r2z-missing {
   color: #d8a94a;
+}
+
+html[data-theme="dark"] .r2z-banner.is-info {
+  border-color: var(--line);
+  background: var(--surface-2);
+  color: var(--ink-2);
+}
+
+html[data-theme="dark"] .r2z-state.is-update {
+  color: #e6c66d;
 }
 
 html[data-theme="dark"] .modal-overlay {
